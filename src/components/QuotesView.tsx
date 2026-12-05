@@ -10,9 +10,10 @@ import {
   Sparkles,
   Loader2,
   AlertTriangle,
-  Check
+  Check,
+  Users
 } from 'lucide-react';
-import { Quote, QuoteItem, WorkshopSettings } from '../types/workshop';
+import { Quote, QuoteItem, WorkshopSettings, ClientProfile } from '../types/workshop';
 import { formatCurrency, openWhatsApp, generateWhatsAppMessage } from '../utils/whatsapp';
 import type { SendWhatsAppPayload } from './WhatsAppSessionView';
 import { api } from '../utils/api';
@@ -24,6 +25,7 @@ import {
 
 interface QuotesViewProps {
   quotes: Quote[];
+  clients?: ClientProfile[];
   settings: WorkshopSettings;
   onSaveQuote: (quote: Quote) => void;
   onDeleteQuote: (quoteId: string) => void;
@@ -37,6 +39,7 @@ interface QuotesViewProps {
 
 export const QuotesView: React.FC<QuotesViewProps> = ({
   quotes,
+  clients = [],
   settings,
   onSaveQuote,
   onDeleteQuote,
@@ -484,6 +487,34 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 </div>
               )}
               
+              {/* Saved client quick picker */}
+              {clients.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-800/70 border border-zinc-200 dark:border-zinc-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-zinc-700 dark:text-cyan-300 flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5" />
+                    Cargar cliente guardado:
+                  </span>
+                  <select
+                    defaultValue=""
+                    onChange={(e) => {
+                      const c = clients.find((item) => item.id === e.target.value);
+                      if (!c) return;
+                      setClientName(c.name);
+                      setClientPhone(c.phone);
+                      setClientEmail(c.email || '');
+                    }}
+                    className="sm:max-w-xs w-full rounded-lg border border-zinc-300 dark:border-zinc-600 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-white outline-none"
+                  >
+                    <option value="">-- Seleccionar cliente frecuente (opcional) --</option>
+                    {clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} • {c.phone}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {/* Client & Device */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>

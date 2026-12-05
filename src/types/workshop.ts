@@ -358,3 +358,19 @@ export interface WhatsAppDispatchLog {
   sentAt: string;
 }
 
+// -------------------------------------------------------------------
+// PERSISTENT CLIENT DIRECTORY (AUTOCAPTURE & REPEAT VISITS)
+// -------------------------------------------------------------------
+export interface ClientProfile {
+  id: string;
+  name: string;
+  phone: string;
+  email?: string;
+  docId?: string; // Cédula / DNI / NIT / RFC
+  address?: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastVisitAt: string;
+}
+

@@ -21,6 +21,7 @@ import {
   StatusNotification,
   WhatsAppSessionState,
   WhatsAppDispatchLog,
+  ClientProfile,
 } from './types/workshop';
 import {
   api,
@@ -46,6 +47,7 @@ import { TicketPrintModal } from './components/TicketPrintModal';
 import { LoginView } from './components/LoginView';
 import { ClientPortalView } from './components/ClientPortalView';
 import { WhatsAppSessionView, SendWhatsAppPayload } from './components/WhatsAppSessionView';
+import { ClientsView } from './components/ClientsView';
 import type { AppliedAIQuotePayload } from './components/AIMarketQuotePanel';
 
 export default function App() {
@@ -56,6 +58,7 @@ export default function App() {
 
   // Workshop / Admin & Shared State
   const [settings, setSettings] = useState<WorkshopSettings>(DEFAULT_SETTINGS);
+  const [clients, setClients] = useState<ClientProfile[]>([]);
   const [orders, setOrders] = useState<RepairOrder[]>([]);
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
@@ -81,6 +84,7 @@ export default function App() {
   // Modals state
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [orderToEdit, setOrderToEdit] = useState<RepairOrder | null>(null);
+  const [preselectedClientForOrder, setPreselectedClientForOrder] = useState<ClientProfile | null>(null);
   const [selectedOrderForDetail, setSelectedOrderForDetail] = useState<RepairOrder | null>(null);
 
   // Document printing modal (PDF)
@@ -106,6 +110,7 @@ export default function App() {
 
   const applyAdminBootstrap = useCallback((data: AdminBootstrapPayload) => {
     setSettings(data.settings);
+    if (Array.isArray(data.clients)) setClients(data.clients);
     setOrders(data.orders);
     setQuotes(data.quotes);
     setInvoices(data.invoices);
@@ -237,12 +242,24 @@ export default function App() {
 
   // --- ADMIN CRUD HANDLERS ---
 
+  const handleSaveClient = async (client: Partial<ClientProfile> & { name: string; phone: string }) => {
+    const res = await api.saveClient(client);
+    setClients(res.clients);
+  };
+
+  const handleDeleteClient = async (clientId: string) => {
+    const res = await api.deleteClient(clientId);
+    setClients(res.clients);
+  };
+
   const handleSaveOrder = async (order: RepairOrder, shouldPrint: boolean = false) => {
     const res = await api.saveOrder(order);
     setOrders(res.orders);
+    if (Array.isArray(res.clients)) setClients(res.clients);
     setNotifications(res.notifications);
     setShowOrderModal(false);
     setOrderToEdit(null);
+    setPreselectedClientForOrder(null);
 
     if (selectedOrderForDetail && selectedOrderForDetail.id === order.id) {
       setSelectedOrderForDetail(res.order);
@@ -260,6 +277,7 @@ export default function App() {
   const handleUpdateOrder = async (updatedOrder: RepairOrder) => {
     const res = await api.updateOrder(updatedOrder);
     setOrders(res.orders);
+    if (Array.isArray(res.clients)) setClients(res.clients);
     setInvoices(res.invoices);
     setNotifications(res.notifications);
     setSelectedOrderForDetail(res.order);
@@ -276,6 +294,7 @@ export default function App() {
   const handleSaveQuote = async (quote: Quote) => {
     const res = await api.saveQuote(quote);
     setQuotes(res.quotes);
+    if (Array.isArray(res.clients)) setClients(res.clients);
     setNotifications(res.notifications);
   };
 
@@ -305,6 +324,7 @@ export default function App() {
   const handleSavePOSSales = async (updatedSales: POSSale[]) => {
     const res = await api.savePOSSales(updatedSales);
     setPOSSales(res.posSales);
+    if (Array.isArray(res.clients)) setClients(res.clients);
   };
 
   const handleSaveService = async (service: ServiceItem) => {
@@ -482,9 +502,11 @@ export default function App() {
         settings={settings}
         onNewOrder={() => {
           setOrderToEdit(null);
+          setPreselectedClientForOrder(null);
           setShowOrderModal(true);
         }}
         ordersCount={orders.filter(o => o.status !== 'entregado' && o.status !== 'cancelado').length}
+        clientsCount={clients.length}
         lowStockCount={lowStockCount}
         notifications={notifications}
         onMarkNotificationsRead={handleMarkAdminNotificationsRead}
@@ -540,6 +562,7 @@ export default function App() {
             sales={posSales}
             onNewOrder={() => {
               setOrderToEdit(null);
+              setPreselectedClientForOrder(null);
               setShowOrderModal(true);
             }}
             onNewQuote={() => setCurrentTab('quotes')}
@@ -556,6 +579,7 @@ export default function App() {
             onSelectOrder={(ord) => setSelectedOrderForDetail(ord)}
             onNewOrder={() => {
               setOrderToEdit(null);
+              setPreselectedClientForOrder(null);
               setShowOrderModal(true);
             }}
             onDeleteOrder={handleDeleteOrder}
@@ -573,6 +597,27 @@ export default function App() {
                 order: ord
               });
             }}
+            whatsappConnected={isWhatsAppConnected}
+            onSendWhatsApp={handleSendWhatsApp}
+          />
+        )}
+
+        {/* Saved Clients Directory */}
+        {currentTab === 'clients' && (
+          <ClientsView
+            clients={clients}
+            orders={orders}
+            quotes={quotes}
+            invoices={invoices}
+            settings={settings}
+            onSaveClient={handleSaveClient}
+            onDeleteClient={handleDeleteClient}
+            onNewOrderForClient={(client) => {
+              setOrderToEdit(null);
+              setPreselectedClientForOrder(client);
+              setShowOrderModal(true);
+            }}
+            onSelectOrder={(ord) => setSelectedOrderForDetail(ord)}
             whatsappConnected={isWhatsAppConnected}
             onSendWhatsApp={handleSendWhatsApp}
           />
@@ -607,6 +652,7 @@ export default function App() {
           <POSView
             merchandise={merchandise}
             sales={posSales}
+            clients={clients}
             settings={settings}
             onSaveMerchandise={handleSaveMerchandise}
             onSaveSales={handleSavePOSSales}
@@ -623,6 +669,7 @@ export default function App() {
         {currentTab === 'quotes' && (
           <QuotesView
             quotes={quotes}
+            clients={clients}
             settings={settings}
             onSaveQuote={handleSaveQuote}
             onDeleteQuote={handleDeleteQuote}
@@ -702,11 +749,15 @@ export default function App() {
       {showOrderModal && (
         <OrderModal
           orderToEdit={orderToEdit}
+          initialClient={preselectedClientForOrder}
+          clients={clients}
+          orders={orders}
           settings={settings}
           onSave={handleSaveOrder}
           onClose={() => {
             setShowOrderModal(false);
             setOrderToEdit(null);
+            setPreselectedClientForOrder(null);
           }}
           existingCount={orders.length}
         />
@@ -744,6 +795,10 @@ export default function App() {
           quote={docModal.quote}
           invoice={docModal.invoice}
           settings={settings}
+          onUpdateOrder={async (updated) => {
+            await handleUpdateOrder(updated);
+            setDocModal((prev) => ({ ...prev, order: updated }));
+          }}
           onClose={() => setDocModal(prev => ({ ...prev, isOpen: false }))}
         />
       )}

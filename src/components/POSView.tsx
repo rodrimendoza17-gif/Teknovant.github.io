@@ -31,13 +31,15 @@ import {
   POSSale,
   POSPaymentMethod,
   WorkshopSettings,
-  MerchandiseCategory
+  MerchandiseCategory,
+  ClientProfile
 } from '../types/workshop';
 import { openWhatsApp } from '../utils/whatsapp';
 
 interface POSViewProps {
   merchandise: MerchandiseItem[];
   sales: POSSale[];
+  clients?: ClientProfile[];
   settings: WorkshopSettings;
   onSaveMerchandise: (items: MerchandiseItem[]) => void;
   onSaveSales: (sales: POSSale[]) => void;
@@ -53,6 +55,7 @@ interface CartItem {
 export const POSView: React.FC<POSViewProps> = ({
   merchandise,
   sales,
+  clients = [],
   settings,
   onSaveMerchandise,
   onSaveSales,
@@ -627,6 +630,31 @@ export const POSView: React.FC<POSViewProps> = ({
               {/* Custom client fields */}
               {!isAnonymousClient && (
                 <div className="pt-2 border-t border-cyan-500/10 space-y-2 text-xs">
+                  {clients.length > 0 && (
+                    <div>
+                      <label className="block text-[10px] text-cyan-300 mb-0.5">
+                        Cargar Cliente Guardado (Opcional):
+                      </label>
+                      <select
+                        defaultValue=""
+                        onChange={(e) => {
+                          const c = clients.find((item) => item.id === e.target.value);
+                          if (!c) return;
+                          setClientName(c.name);
+                          setClientPhone(c.phone || '');
+                          setClientDocId(c.docId || '');
+                        }}
+                        className="w-full bg-[#090e1d] border border-cyan-500/30 rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-cyan-400"
+                      >
+                        <option value="">-- Seleccionar cliente registrado --</option>
+                        {clients.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name} • {c.phone}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <div>
                     <label className="block text-[10px] text-zinc-400 mb-0.5">Nombre del Cliente</label>
                     <input

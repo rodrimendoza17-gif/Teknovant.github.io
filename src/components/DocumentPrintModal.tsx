@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Printer,
@@ -13,10 +13,21 @@ import {
   Receipt,
   Layers,
   Landmark,
-  CreditCard
+  CreditCard,
+  RotateCcw,
+  Save,
+  Eraser,
+  Image as ImageIcon,
+  Check
 } from 'lucide-react';
 import { RepairOrder, Quote, Invoice, WorkshopSettings } from '../types/workshop';
 import { calculateOrderTotals, formatCurrency, openWhatsApp, generateWhatsAppMessage } from '../utils/whatsapp';
+import {
+  EditablePngRemisionSheet,
+  EditablePngRemisionFields,
+  buildInitialPngRemisionFields,
+  parseAmountInput
+} from './EditablePngRemisionSheet';
 
 export type DocumentType = 'remision_entrada' | 'recibo_entrega' | 'factura' | 'cotizacion';
 
@@ -26,8 +37,20 @@ interface DocumentPrintModalProps {
   quote?: Quote;
   invoice?: Invoice;
   settings: WorkshopSettings;
+  onUpdateOrder?: (updatedOrder: RepairOrder) => Promise<void> | void;
   onClose: () => void;
 }
+
+const REVERSE_PAYMENT_METHOD: Record<string, NonNullable<RepairOrder['paymentMethod']>> = {
+  efectivo: 'efectivo',
+  transferencia: 'transferencia',
+  deposito: 'deposito',
+  'depósito': 'deposito',
+  tarjeta: 'tarjeta',
+  'billetera digital': 'nequi_daviplata',
+  nequi_daviplata: 'nequi_daviplata',
+  otro: 'otro',
+};
 
 export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
   type,
@@ -35,10 +58,45 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
   quote,
   invoice,
   settings,
+  onUpdateOrder,
   onClose
 }) => {
-  const [printFormat, setPrintFormat] = useState<'a4' | 'ticket'>('a4');
+  const [printFormat, setPrintFormat] = useState<'png_oficial' | 'a4' | 'ticket'>(
+    type === 'remision_entrada' ? 'png_oficial' : 'a4'
+  );
   const currency = settings.currency || '$';
+  const totals = order ? calculateOrderTotals(order) : null;
+
+  const [pngFields, setPngFields] = useState<EditablePngRemisionFields>(() =>
+    buildInitialPngRemisionFields(order, totals?.total, totals?.balanceDue)
+  );
+  const [pngDirty, setPngDirty] = useState(false);
+  const [savingPngOrder, setSavingPngOrder] = useState(false);
+  const [savedPngFeedback, setSavedPngFeedback] = useState(false);
+
+  useEffect(() => {
+    setPrintFormat(type === 'remision_entrada' ? 'png_oficial' : 'a4');
+    const nextTotals = order ? calculateOrderTotals(order) : null;
+    setPngFields(buildInitialPngRemisionFields(order, nextTotals?.total, nextTotals?.balanceDue));
+    setPngDirty(false);
+    setSavedPngFeedback(false);
+  }, [
+    type,
+    order?.id,
+    order?.createdAt,
+    order?.depositPaid,
+    order?.laborCost,
+    order?.paymentMethod,
+    order?.signatureEntryUrl,
+    order?.reportedFault,
+    order?.physicalCondition,
+    order?.clientName,
+    order?.clientPhone,
+    order?.brand,
+    order?.model,
+    order?.serialOrImei,
+    order?.technicianAssigned,
+  ]);
 
   const handlePrint = () => {
     window.print();
@@ -82,7 +140,71 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     docDate = invoice ? new Date(invoice.createdAt).toLocaleDateString() : new Date().toLocaleDateString();
   }
 
-  const totals = order ? calculateOrderTotals(order) : null;
+  const handlePngFieldsChange = (next: EditablePngRemisionFields) => {
+    setPngFields(next);
+    setPngDirty(true);
+    setSavedPngFeedback(false);
+  };
+
+  const handleResetPngFromOrder = () => {
+    setPngFields(buildInitialPngRemisionFields(order, totals?.total, totals?.balanceDue));
+    setPngDirty(false);
+  };
+
+  const handleClearPngToBlank = () => {
+    setPngFields(buildInitialPngRemisionFields(undefined));
+    setPngDirty(false);
+  };
+
+  const handleSavePngEditsToOrder = async () => {
+    if (!order || !onUpdateOrder) return;
+    setSavingPngOrder(true);
+    try {
+      const nextDeposit = parseAmountInput(pngFields.depositPaid);
+      const nextEstimatedTotal = parseAmountInput(pngFields.estimatedCost);
+      const partsSubtotal = (order.parts || []).reduce((s, p) => s + p.price * p.quantity, 0);
+      const taxFactor = 1 + (order.taxPercent || 0) / 100;
+      const targetPreTaxSubtotal = taxFactor > 0 ? nextEstimatedTotal / taxFactor : nextEstimatedTotal;
+      const nextLaborCost = Math.max(
+        0,
+        Math.round((targetPreTaxSubtotal + (order.discount || 0) - partsSubtotal) * 100) / 100
+      );
+
+      const normalizedPaymentKey = pngFields.paymentMethod.trim().toLowerCase();
+      const mappedPayment =
+        REVERSE_PAYMENT_METHOD[normalizedPaymentKey] || order.paymentMethod || 'efectivo';
+
+      const parsedAccessories = pngFields.accessories
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => Boolean(s) && s.toLowerCase() !== 'ninguno');
+
+      const updatedOrder: RepairOrder = {
+        ...order,
+        orderNumber: pngFields.folio.trim() || order.orderNumber,
+        clientName: pngFields.clientName.trim() || order.clientName,
+        clientPhone: pngFields.clientPhone.trim() || order.clientPhone,
+        brand: pngFields.brand.trim() || order.brand,
+        model: pngFields.model.trim() || order.model,
+        serialOrImei: pngFields.serialOrImei.trim(),
+        accessories: parsedAccessories,
+        reportedFault: pngFields.reportedFault.trim() || order.reportedFault,
+        physicalCondition: pngFields.physicalCondition.trim(),
+        technicalDiagnostic: pngFields.requestedService.trim() || order.technicalDiagnostic,
+        laborCost: nextLaborCost,
+        depositPaid: nextDeposit,
+        paymentMethod: mappedPayment,
+        signatureEntryUrl: pngFields.clientSignatureUrl,
+        technicianAssigned: pngFields.receivedBy.trim() || order.technicianAssigned,
+      };
+
+      await onUpdateOrder(updatedOrder);
+      setPngDirty(false);
+      setSavedPngFeedback(true);
+    } finally {
+      setSavingPngOrder(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto print:p-0 print:bg-white print:static">
@@ -105,18 +227,34 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Format toggle: Letter vs 80mm receipt */}
+          <div className="flex items-center gap-2 flex-wrap">
+            {/* Format toggle: Official Editable PNG (for Remision), Letter Classic, or 80mm receipt */}
             <div className="hidden sm:flex items-center bg-zinc-200 dark:bg-zinc-800 rounded-lg p-0.5 text-xs font-medium">
+              {type === 'remision_entrada' && (
+                <button
+                  type="button"
+                  onClick={() => setPrintFormat('png_oficial')}
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-md transition cursor-pointer ${
+                    printFormat === 'png_oficial'
+                      ? 'bg-blue-600 text-white shadow-xs font-semibold'
+                      : 'text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  Formato Oficial PNG
+                </button>
+              )}
               <button
+                type="button"
                 onClick={() => setPrintFormat('a4')}
-                className={`px-2.5 py-1 rounded-md transition ${printFormat === 'a4' ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs' : 'text-zinc-600 dark:text-zinc-400'}`}
+                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${printFormat === 'a4' ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs' : 'text-zinc-600 dark:text-zinc-400'}`}
               >
-                Hoja Carta / A4 (1 Hoja)
+                Hoja Carta / A4
               </button>
               <button
+                type="button"
                 onClick={() => setPrintFormat('ticket')}
-                className={`px-2.5 py-1 rounded-md transition ${printFormat === 'ticket' ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs' : 'text-zinc-600 dark:text-zinc-400'}`}
+                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${printFormat === 'ticket' ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs' : 'text-zinc-600 dark:text-zinc-400'}`}
               >
                 Ticket 80mm
               </button>
@@ -148,10 +286,70 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
           </div>
         </div>
 
+        {/* Editable PNG Controls Bar */}
+        {type === 'remision_entrada' && printFormat === 'png_oficial' && (
+          <div className="px-4 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-blue-50/90 dark:bg-[#091229] flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            <span className="text-blue-900 dark:text-cyan-200 font-medium">
+              Haz clic sobre cualquier línea del formato para editar datos, anticipo o firma antes de imprimir.
+            </span>
+            <div className="flex items-center gap-2">
+              {order && (
+                <button
+                  type="button"
+                  onClick={handleResetPngFromOrder}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Restaurar de Orden
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleClearPngToBlank}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
+              >
+                <Eraser className="w-3 h-3" />
+                Dejar en Blanco
+              </button>
+              {order && onUpdateOrder && (pngDirty || savedPngFeedback) && (
+                <button
+                  type="button"
+                  disabled={savingPngOrder || !pngDirty}
+                  onClick={handleSavePngEditsToOrder}
+                  className={`inline-flex items-center gap-1 px-3 py-1 rounded-md font-bold transition cursor-pointer ${
+                    savedPngFeedback && !pngDirty
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-cyan-600 hover:bg-cyan-500 text-white'
+                  }`}
+                >
+                  {savedPngFeedback && !pngDirty ? (
+                    <>
+                      <Check className="w-3 h-3" />
+                      Guardado en Orden
+                    </>
+                  ) : (
+                    <>
+                      <Save className="w-3 h-3" />
+                      {savingPngOrder ? 'Guardando...' : 'Guardar Cambios en Orden'}
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Scrollable Printable Document Container */}
         <div className="p-3 sm:p-5 overflow-y-auto flex-1 bg-zinc-100 dark:bg-zinc-950 flex justify-center print:p-0 print:bg-white print:overflow-visible">
-          
-          {/* Printable Sheet: strictly bounded for clean single-page letter/A4 printing */}
+          {type === 'remision_entrada' && printFormat === 'png_oficial' ? (
+            <div
+              id="printable-document"
+              className="printable-png-sheet bg-white shadow-xl border border-zinc-300 print:border-none print:shadow-none w-full max-w-[780px]"
+            >
+              <EditablePngRemisionSheet fields={pngFields} onChange={handlePngFieldsChange} />
+            </div>
+          ) : (
+          /* Printable Sheet: strictly bounded for clean single-page letter/A4 printing */
           <div
             id="printable-document"
             className={`bg-white text-zinc-900 shadow-lg border border-zinc-200 print:border-none print:shadow-none transition-all ${
@@ -732,6 +930,7 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
             </div>
 
           </div>
+          )}
         </div>
 
       </div>

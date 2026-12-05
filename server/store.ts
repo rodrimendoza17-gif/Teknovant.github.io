@@ -12,6 +12,7 @@ import type {
   StatusNotification,
   OrderStatus,
   WhatsAppDispatchLog,
+  ClientProfile,
 } from '../src/types/workshop.ts';
 import {
   DEFAULT_SETTINGS,
@@ -26,6 +27,7 @@ import {
 export interface WorkshopDB {
   adminPasswordHash: string | null;
   settings: WorkshopSettings;
+  clients: ClientProfile[];
   orders: RepairOrder[];
   quotes: Quote[];
   invoices: Invoice[];
@@ -80,9 +82,10 @@ export function verifyPasswordHash(password: string, storedHash: string): boolea
 }
 
 function createInitialDB(): WorkshopDB {
-  return {
+  const db: WorkshopDB = {
     adminPasswordHash: null,
     settings: structuredClone(DEFAULT_SETTINGS),
+    clients: [],
     orders: structuredClone(SEED_ORDERS),
     quotes: structuredClone(SEED_QUOTES),
     invoices: structuredClone(SEED_INVOICES),
@@ -107,6 +110,8 @@ function createInitialDB(): WorkshopDB {
     ],
     whatsappMessages: [],
   };
+  seedClientsFromRecords(db);
+  return db;
 }
 
 let cachedDB: WorkshopDB | null = null;
@@ -126,6 +131,7 @@ export function loadDB(): WorkshopDB {
     const raw = fs.readFileSync(DB_FILE, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<WorkshopDB>;
     const seed = createInitialDB();
+    const loadedClients = Array.isArray(parsed.clients) ? parsed.clients : [];
     cachedDB = {
       adminPasswordHash: parsed.adminPasswordHash ?? null,
       settings: {
@@ -136,6 +142,7 @@ export function loadDB(): WorkshopDB {
           ...(parsed.settings?.acceptedPaymentMethods || {}),
         },
       },
+      clients: loadedClients,
       orders: Array.isArray(parsed.orders) ? parsed.orders : seed.orders,
       quotes: Array.isArray(parsed.quotes) ? parsed.quotes : seed.quotes,
       invoices: Array.isArray(parsed.invoices) ? parsed.invoices : seed.invoices,
@@ -145,6 +152,10 @@ export function loadDB(): WorkshopDB {
       notifications: Array.isArray(parsed.notifications) ? parsed.notifications : seed.notifications,
       whatsappMessages: Array.isArray(parsed.whatsappMessages) ? parsed.whatsappMessages : [],
     };
+    if (!Array.isArray(parsed.clients) || (loadedClients.length === 0 && cachedDB.orders.length > 0)) {
+      seedClientsFromRecords(cachedDB);
+      saveDB(cachedDB);
+    }
     return cachedDB;
   } catch (err) {
     console.error('Failed to load workshop DB, falling back to seed:', err);
@@ -389,4 +400,164 @@ export function clearWhatsAppMessageLogs(): WhatsAppDispatchLog[] {
   db.whatsappMessages = [];
   saveDB(db);
   return db.whatsappMessages;
+}
+
+// -------------------------------------------------------------------
+// CLIENT DIRECTORY UPSERT & BACKFILL HELPERS
+// -------------------------------------------------------------------
+function normalizeDocId(docId: string | undefined): string {
+  return (docId || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function isGenericClientName(name: string | undefined): boolean {
+  const clean = (name || '').trim().toLowerCase();
+  return !clean || clean === 'cliente mostrador' || clean === 'mostrador' || clean === 'n/a' || clean === 'anonimo' || clean === 'anónimo';
+}
+
+export interface ClientUpsertInput {
+  id?: string;
+  name?: string;
+  phone?: string;
+  email?: string;
+  docId?: string;
+  address?: string;
+  notes?: string;
+  visitAt?: string;
+}
+
+export function upsertClientProfile(
+  db: WorkshopDB,
+  input: ClientUpsertInput
+): ClientProfile | null {
+  const rawName = (input.name || '').trim();
+  const rawPhone = (input.phone || '').trim();
+  const rawEmail = (input.email || '').trim();
+  const rawDocId = (input.docId || '').trim();
+  const rawAddress = (input.address || '').trim();
+  const rawNotes = (input.notes || '').trim();
+
+  if (isGenericClientName(rawName) && !rawPhone && !rawEmail) {
+    return null;
+  }
+  if (!rawName && !rawPhone) {
+    return null;
+  }
+
+  if (!Array.isArray(db.clients)) {
+    db.clients = [];
+  }
+
+  const normPhone = normalizePhone(rawPhone);
+  const normEmail = normalizeEmail(rawEmail);
+  const normDoc = normalizeDocId(rawDocId);
+  const normName = rawName.toLowerCase();
+
+  let matchIndex = -1;
+  if (input.id) {
+    matchIndex = db.clients.findIndex((c) => c.id === input.id);
+  }
+  if (matchIndex === -1 && normPhone.length >= 6) {
+    matchIndex = db.clients.findIndex((c) => normalizePhone(c.phone) === normPhone);
+  }
+  if (matchIndex === -1 && normEmail) {
+    matchIndex = db.clients.findIndex((c) => normalizeEmail(c.email) === normEmail);
+  }
+  if (matchIndex === -1 && normDoc.length >= 4) {
+    matchIndex = db.clients.findIndex((c) => normalizeDocId(c.docId) === normDoc);
+  }
+  if (matchIndex === -1 && normName && !isGenericClientName(rawName)) {
+    matchIndex = db.clients.findIndex((c) => {
+      if (c.name.trim().toLowerCase() !== normName) return false;
+      const existingPhone = normalizePhone(c.phone);
+      return !existingPhone || !normPhone || existingPhone === normPhone;
+    });
+  }
+
+  const nowIso = new Date().toISOString();
+  const visitIso = input.visitAt && !Number.isNaN(new Date(input.visitAt).getTime())
+    ? new Date(input.visitAt).toISOString()
+    : nowIso;
+
+  if (matchIndex >= 0) {
+    const existing = db.clients[matchIndex];
+    const updated: ClientProfile = {
+      ...existing,
+      name: !isGenericClientName(rawName) ? rawName : existing.name,
+      phone: rawPhone || existing.phone,
+      email: rawEmail || existing.email,
+      docId: rawDocId || existing.docId,
+      address: rawAddress || existing.address,
+      notes: rawNotes || existing.notes,
+      updatedAt: nowIso,
+      lastVisitAt:
+        new Date(visitIso).getTime() > new Date(existing.lastVisitAt || 0).getTime()
+          ? visitIso
+          : existing.lastVisitAt || visitIso,
+    };
+    db.clients.splice(matchIndex, 1);
+    db.clients.unshift(updated);
+    return updated;
+  }
+
+  const created: ClientProfile = {
+    id: input.id || `cli-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: !isGenericClientName(rawName) ? rawName : rawPhone,
+    phone: rawPhone,
+    email: rawEmail || undefined,
+    docId: rawDocId || undefined,
+    address: rawAddress || undefined,
+    notes: rawNotes || undefined,
+    createdAt: visitIso,
+    updatedAt: nowIso,
+    lastVisitAt: visitIso,
+  };
+  db.clients.unshift(created);
+  return created;
+}
+
+export function seedClientsFromRecords(db: WorkshopDB): void {
+  if (!Array.isArray(db.clients)) {
+    db.clients = [];
+  }
+  // Index oldest to newest so most recent clients bubble up naturally
+  const orderedOrders = [...(db.orders || [])].reverse();
+  for (const ord of orderedOrders) {
+    upsertClientProfile(db, {
+      name: ord.clientName,
+      phone: ord.clientPhone,
+      email: ord.clientEmail,
+      docId: ord.clientDocId,
+      address: ord.clientAddress,
+      visitAt: ord.createdAt,
+    });
+  }
+  const orderedQuotes = [...(db.quotes || [])].reverse();
+  for (const q of orderedQuotes) {
+    upsertClientProfile(db, {
+      name: q.clientName,
+      phone: q.clientPhone,
+      email: q.clientEmail,
+      visitAt: q.createdAt,
+    });
+  }
+  const orderedInvoices = [...(db.invoices || [])].reverse();
+  for (const inv of orderedInvoices) {
+    upsertClientProfile(db, {
+      name: inv.clientName,
+      phone: inv.clientPhone,
+      email: inv.clientEmail,
+      docId: inv.clientDocId,
+      address: inv.clientAddress,
+      visitAt: inv.createdAt,
+    });
+  }
+  const orderedSales = [...(db.posSales || [])].reverse();
+  for (const sale of orderedSales) {
+    upsertClientProfile(db, {
+      name: sale.clientName,
+      phone: sale.clientPhone,
+      docId: sale.clientDocId,
+      visitAt: sale.createdAt,
+    });
+  }
 }

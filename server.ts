@@ -48,6 +48,7 @@ import type {
   ServiceItem,
   StatusNotification,
   WhatsAppSessionState,
+  ClientProfile,
 } from './src/types/workshop.ts';
 import {
   loadDB,
@@ -61,6 +62,8 @@ import {
   getStatusDisplayLabel,
   isClientRecordMatch,
   resetServerDB,
+  upsertClientProfile,
+  seedClientsFromRecords,
 } from './server/store.ts';
 import {
   getWhatsAppStatus,
@@ -197,6 +200,7 @@ function broadcastStateRefresh(affectedPhone?: string, affectedEmail?: string) {
         type: 'admin:sync',
         data: {
           settings: db.settings,
+          clients: db.clients,
           orders: db.orders,
           quotes: db.quotes,
           invoices: db.invoices,
@@ -874,6 +878,7 @@ app.get('/api/admin/bootstrap', requireAdmin, (_req, res) => {
   const db = loadDB();
   res.json({
     settings: db.settings,
+    clients: db.clients,
     orders: db.orders,
     quotes: db.quotes,
     invoices: db.invoices,
@@ -882,6 +887,85 @@ app.get('/api/admin/bootstrap', requireAdmin, (_req, res) => {
     services: db.services,
     notifications: db.notifications,
   });
+});
+
+// Clients Directory (List / Create or Update / Delete)
+app.get('/api/clients', requireAdmin, (_req, res) => {
+  const db = loadDB();
+  res.json({ clients: db.clients });
+});
+
+app.post('/api/clients', requireAdmin, (req, res) => {
+  const db = loadDB();
+  const body = (req.body || {}) as Partial<ClientProfile>;
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+  const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 40) : '';
+  const email = typeof body.email === 'string' ? body.email.trim().slice(0, 120) : undefined;
+  const docId = typeof body.docId === 'string' ? body.docId.trim().slice(0, 60) : undefined;
+  const address = typeof body.address === 'string' ? body.address.trim().slice(0, 200) : undefined;
+  const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 400) : undefined;
+  const id = typeof body.id === 'string' ? body.id.trim().slice(0, 80) : undefined;
+
+  if (!name && !phone) {
+    res.status(400).json({ error: 'Ingresa al menos el nombre o teléfono del cliente.' });
+    return;
+  }
+
+  let saved: ClientProfile | null = null;
+  if (id) {
+    const idx = db.clients.findIndex((c) => c.id === id);
+    if (idx >= 0) {
+      const existing = db.clients[idx];
+      const nowIso = new Date().toISOString();
+      saved = {
+        ...existing,
+        name: name || existing.name,
+        phone,
+        email: email || undefined,
+        docId: docId || undefined,
+        address: address || undefined,
+        notes: notes || undefined,
+        updatedAt: nowIso,
+      };
+      db.clients.splice(idx, 1);
+      db.clients.unshift(saved);
+    }
+  }
+
+  if (!saved) {
+    saved = upsertClientProfile(db, {
+      id,
+      name,
+      phone,
+      email,
+      docId,
+      address,
+      notes,
+    });
+  }
+
+  if (!saved) {
+    res.status(400).json({ error: 'No se pudo registrar el cliente con esos datos.' });
+    return;
+  }
+
+  saveDB(db);
+  broadcastStateRefresh();
+  res.json({ client: saved, clients: db.clients });
+});
+
+app.delete('/api/clients/:id', requireAdmin, (req, res) => {
+  const db = loadDB();
+  const targetId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+  const exists = db.clients.some((c) => c.id === targetId);
+  if (!exists) {
+    res.status(404).json({ error: 'Cliente no encontrado.' });
+    return;
+  }
+  db.clients = db.clients.filter((c) => c.id !== targetId);
+  saveDB(db);
+  broadcastStateRefresh();
+  res.json({ ok: true, clients: db.clients });
 });
 
 // Orders (Create / Update / Delete)
@@ -914,9 +998,18 @@ app.post('/api/orders', requireAdmin, (req, res) => {
     broadcastNotification(notif);
   }
 
+  upsertClientProfile(db, {
+    name: order.clientName,
+    phone: order.clientPhone,
+    email: order.clientEmail,
+    docId: order.clientDocId,
+    address: order.clientAddress,
+    visitAt: order.createdAt,
+  });
+
   saveDB(db);
   broadcastStateRefresh(order.clientPhone, order.clientEmail);
-  res.json({ order, orders: db.orders, notifications: db.notifications });
+  res.json({ order, orders: db.orders, clients: db.clients, notifications: db.notifications });
 });
 
 app.put('/api/orders/:id', requireAdmin, (req, res) => {
@@ -1029,12 +1122,21 @@ app.put('/api/orders/:id', requireAdmin, (req, res) => {
     }
   }
 
+  upsertClientProfile(db, {
+    name: incoming.clientName,
+    phone: incoming.clientPhone,
+    email: incoming.clientEmail,
+    docId: incoming.clientDocId,
+    address: incoming.clientAddress,
+  });
+
   saveDB(db);
   if (generatedNotif) broadcastNotification(generatedNotif);
   broadcastStateRefresh(incoming.clientPhone, incoming.clientEmail);
   res.json({
     order: incoming,
     orders: db.orders,
+    clients: db.clients,
     invoices: db.invoices,
     notifications: db.notifications,
   });
@@ -1076,9 +1178,16 @@ app.post('/api/quotes', requireAdmin, (req, res) => {
     });
     broadcastNotification(notif);
   }
+  upsertClientProfile(db, {
+    name: quote.clientName,
+    phone: quote.clientPhone,
+    email: quote.clientEmail,
+    visitAt: quote.createdAt,
+  });
+
   saveDB(db);
   broadcastStateRefresh(quote.clientPhone, quote.clientEmail);
-  res.json({ quote, quotes: db.quotes, notifications: db.notifications });
+  res.json({ quote, quotes: db.quotes, clients: db.clients, notifications: db.notifications });
 });
 
 app.delete('/api/quotes/:id', requireAdmin, (req, res) => {
@@ -1185,9 +1294,18 @@ app.post('/api/invoices', requireAdmin, (req, res) => {
   } else {
     db.invoices = [invoice, ...db.invoices];
   }
+  upsertClientProfile(db, {
+    name: invoice.clientName,
+    phone: invoice.clientPhone,
+    email: invoice.clientEmail,
+    docId: invoice.clientDocId,
+    address: invoice.clientAddress,
+    visitAt: invoice.createdAt,
+  });
+
   saveDB(db);
   broadcastStateRefresh(invoice.clientPhone, invoice.clientEmail);
-  res.json({ invoice, invoices: db.invoices });
+  res.json({ invoice, invoices: db.invoices, clients: db.clients });
 });
 
 app.delete('/api/invoices/:id', requireAdmin, (req, res) => {
@@ -1224,9 +1342,18 @@ app.put('/api/pos/sales', requireAdmin, (req, res) => {
     return;
   }
   db.posSales = req.body.sales as POSSale[];
+  if (db.posSales.length > 0) {
+    const latest = db.posSales[0];
+    upsertClientProfile(db, {
+      name: latest.clientName,
+      phone: latest.clientPhone,
+      docId: latest.clientDocId,
+      visitAt: latest.createdAt,
+    });
+  }
   saveDB(db);
   broadcastStateRefresh();
-  res.json({ posSales: db.posSales });
+  res.json({ posSales: db.posSales, clients: db.clients });
 });
 
 // Services catalog (Create / Update / Delete)
@@ -1292,12 +1419,19 @@ app.post('/api/backup/import', requireAdmin, (req, res) => {
   if (Array.isArray(data.merchandise)) db.merchandise = data.merchandise;
   if (Array.isArray(data.posSales)) db.posSales = data.posSales;
   if (Array.isArray(data.services)) db.services = data.services;
+  if (Array.isArray(data.clients)) {
+    db.clients = data.clients;
+  } else {
+    db.clients = [];
+    seedClientsFromRecords(db);
+  }
   saveDB(db);
   broadcastStateRefresh();
   res.json({
     ok: true,
     data: {
       settings: db.settings,
+      clients: db.clients,
       orders: db.orders,
       quotes: db.quotes,
       invoices: db.invoices,
@@ -1316,6 +1450,7 @@ app.post('/api/backup/reset', requireAdmin, (_req, res) => {
     ok: true,
     data: {
       settings: db.settings,
+      clients: db.clients,
       orders: db.orders,
       quotes: db.quotes,
       invoices: db.invoices,

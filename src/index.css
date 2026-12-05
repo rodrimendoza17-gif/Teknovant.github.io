@@ -70,6 +70,29 @@
     overflow: hidden !important;
   }
 
+  #printable-document.printable-png-sheet {
+    width: auto !important;
+    height: 266mm !important;
+    max-height: 266mm !important;
+    max-width: 100% !important;
+    aspect-ratio: 1024 / 1536 !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+  }
+
+  #printable-document.printable-png-sheet input,
+  #printable-document.printable-png-sheet textarea {
+    border-color: transparent !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    outline: none !important;
+  }
+
+  #printable-document.printable-png-sheet input::placeholder,
+  #printable-document.printable-png-sheet textarea::placeholder {
+    color: transparent !important;
+  }
+
   /* Thermal POS Receipt Printer 80mm / 58mm roll rules */
   #printable-ticket, .thermal-ticket-container {
     display: block !important;

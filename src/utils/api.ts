@@ -10,6 +10,7 @@ import type {
   StatusNotification,
   WhatsAppSessionState,
   WhatsAppDispatchLog,
+  ClientProfile,
 } from '../types/workshop';
 
 // Keep auth token strictly in JS memory (never localStorage or sessionStorage)
@@ -59,6 +60,7 @@ export interface AuthStatusResponse {
 
 export interface AdminBootstrapPayload {
   settings: WorkshopSettings;
+  clients?: ClientProfile[];
   orders: RepairOrder[];
   quotes: Quote[];
   invoices: Invoice[];
@@ -141,8 +143,26 @@ export const api = {
   // Admin Data
   getAdminBootstrap: () => apiRequest<AdminBootstrapPayload>('/api/admin/bootstrap'),
 
+  getClients: () => apiRequest<{ clients: ClientProfile[] }>('/api/clients'),
+
+  saveClient: (client: Partial<ClientProfile> & { name: string; phone: string }) =>
+    apiRequest<{ client: ClientProfile; clients: ClientProfile[] }>('/api/clients', {
+      method: 'POST',
+      body: JSON.stringify(client),
+    }),
+
+  deleteClient: (clientId: string) =>
+    apiRequest<{ ok: boolean; clients: ClientProfile[] }>(`/api/clients/${encodeURIComponent(clientId)}`, {
+      method: 'DELETE',
+    }),
+
   saveOrder: (order: RepairOrder) =>
-    apiRequest<{ order: RepairOrder; orders: RepairOrder[]; notifications: StatusNotification[] }>('/api/orders', {
+    apiRequest<{
+      order: RepairOrder;
+      orders: RepairOrder[];
+      clients?: ClientProfile[];
+      notifications: StatusNotification[];
+    }>('/api/orders', {
       method: 'POST',
       body: JSON.stringify(order),
     }),
@@ -151,6 +171,7 @@ export const api = {
     apiRequest<{
       order: RepairOrder;
       orders: RepairOrder[];
+      clients?: ClientProfile[];
       invoices: Invoice[];
       notifications: StatusNotification[];
     }>(`/api/orders/${encodeURIComponent(order.id)}`, {
@@ -164,7 +185,12 @@ export const api = {
     }),
 
   saveQuote: (quote: Quote) =>
-    apiRequest<{ quote: Quote; quotes: Quote[]; notifications: StatusNotification[] }>('/api/quotes', {
+    apiRequest<{
+      quote: Quote;
+      quotes: Quote[];
+      clients?: ClientProfile[];
+      notifications: StatusNotification[];
+    }>('/api/quotes', {
       method: 'POST',
       body: JSON.stringify(quote),
     }),
@@ -185,7 +211,7 @@ export const api = {
     }),
 
   saveInvoice: (invoice: Invoice) =>
-    apiRequest<{ invoice: Invoice; invoices: Invoice[] }>('/api/invoices', {
+    apiRequest<{ invoice: Invoice; invoices: Invoice[]; clients?: ClientProfile[] }>('/api/invoices', {
       method: 'POST',
       body: JSON.stringify(invoice),
     }),
@@ -202,7 +228,7 @@ export const api = {
     }),
 
   savePOSSales: (sales: POSSale[]) =>
-    apiRequest<{ posSales: POSSale[] }>('/api/pos/sales', {
+    apiRequest<{ posSales: POSSale[]; clients?: ClientProfile[] }>('/api/pos/sales', {
       method: 'PUT',
       body: JSON.stringify({ sales }),
     }),

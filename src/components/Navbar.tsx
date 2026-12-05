@@ -17,7 +17,8 @@ import {
   Bell,
   LogOut,
   CheckCheck,
-  MessageSquare
+  MessageSquare,
+  Users
 } from 'lucide-react';
 import { WorkshopSettings, StatusNotification, AuthUser } from '../types/workshop';
 
@@ -27,6 +28,7 @@ interface NavbarProps {
   settings: WorkshopSettings;
   onNewOrder: () => void;
   ordersCount: number;
+  clientsCount?: number;
   lowStockCount?: number;
   notifications?: StatusNotification[];
   onMarkNotificationsRead?: () => void;
@@ -41,6 +43,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   settings,
   onNewOrder,
   ordersCount,
+  clientsCount = 0,
   lowStockCount = 0,
   notifications = [],
   onMarkNotificationsRead,
@@ -67,6 +70,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const navItems = [
     { id: 'dashboard', label: 'Centro Mando', icon: LayoutDashboard },
     { id: 'orders', label: 'Taller & Remisiones', icon: Layers, badge: ordersCount },
+    { id: 'clients', label: 'Clientes', icon: Users, badge: clientsCount > 0 ? clientsCount : undefined },
     { id: 'services', label: 'Servicios', icon: Wind },
     { id: 'inventory', label: 'Mercancía', icon: Package, badge: lowStockCount > 0 ? lowStockCount : undefined, badgeColor: 'amber' },
     { id: 'pos', label: 'Punto Venta', icon: ShoppingBag },

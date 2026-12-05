@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   X,
   Smartphone,
@@ -17,14 +17,21 @@ import {
   ChevronRight,
   ChevronLeft,
   Sparkles,
-  Cpu
+  Cpu,
+  Search,
+  Users,
+  History,
+  RotateCcw
 } from 'lucide-react';
-import { RepairOrder, DeviceType, Priority, WorkshopSettings } from '../types/workshop';
+import { RepairOrder, DeviceType, Priority, WorkshopSettings, ClientProfile } from '../types/workshop';
 import { SignaturePad } from './SignaturePad';
 import { formatCurrency } from '../utils/whatsapp';
 
 interface OrderModalProps {
   orderToEdit?: RepairOrder | null;
+  initialClient?: ClientProfile | null;
+  clients?: ClientProfile[];
+  orders?: RepairOrder[];
   settings: WorkshopSettings;
   onSave: (order: RepairOrder, shouldPrint?: boolean) => void;
   onClose: () => void;
@@ -48,6 +55,9 @@ const POPULAR_BRANDS = [
 
 export const OrderModal: React.FC<OrderModalProps> = ({
   orderToEdit,
+  initialClient,
+  clients = [],
+  orders = [],
   settings,
   onSave,
   onClose,
@@ -59,12 +69,28 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   // Wizard tab step state: 1 (Cliente), 2 (Equipo), 3 (Diagnostico), 4 (Costos & Firma)
   const [activeStep, setActiveStep] = useState<number>(1);
 
+  // Registered client reuse state
+  const [selectedClient, setSelectedClient] = useState<ClientProfile | null>(
+    !isEditing && initialClient ? initialClient : null
+  );
+  const [clientSearch, setClientSearch] = useState('');
+
   // Form states
-  const [clientName, setClientName] = useState(orderToEdit?.clientName || '');
-  const [clientPhone, setClientPhone] = useState(orderToEdit?.clientPhone || '');
-  const [clientEmail, setClientEmail] = useState(orderToEdit?.clientEmail || '');
-  const [clientDocId, setClientDocId] = useState(orderToEdit?.clientDocId || '');
-  const [clientAddress, setClientAddress] = useState(orderToEdit?.clientAddress || '');
+  const [clientName, setClientName] = useState(
+    orderToEdit?.clientName || initialClient?.name || ''
+  );
+  const [clientPhone, setClientPhone] = useState(
+    orderToEdit?.clientPhone || initialClient?.phone || ''
+  );
+  const [clientEmail, setClientEmail] = useState(
+    orderToEdit?.clientEmail || initialClient?.email || ''
+  );
+  const [clientDocId, setClientDocId] = useState(
+    orderToEdit?.clientDocId || initialClient?.docId || ''
+  );
+  const [clientAddress, setClientAddress] = useState(
+    orderToEdit?.clientAddress || initialClient?.address || ''
+  );
 
   const [deviceType, setDeviceType] = useState<DeviceType>(orderToEdit?.deviceType || 'celular');
   const [brand, setBrand] = useState(orderToEdit?.brand || '');
@@ -90,12 +116,103 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const [laborCost, setLaborCost] = useState<number>(orderToEdit?.laborCost || 35);
   const [depositPaid, setDepositPaid] = useState<number>(orderToEdit?.depositPaid || 0);
+  const [paymentMethod, setPaymentMethod] = useState<NonNullable<RepairOrder['paymentMethod']>>(
+    orderToEdit?.paymentMethod || 'efectivo'
+  );
   const [discount, setDiscount] = useState<number>(orderToEdit?.discount || 0);
   const [warrantyDays, setWarrantyDays] = useState<number>(orderToEdit?.warrantyDays || settings.defaultWarrantyDays || 90);
 
   const [signatureEntryUrl, setSignatureEntryUrl] = useState<string | undefined>(orderToEdit?.signatureEntryUrl);
   const [showSignaturePad, setShowSignaturePad] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const normalizePhoneDigits = (p?: string) => {
+    const d = (p || '').replace(/[^0-9]/g, '');
+    return d.length > 10 ? d.slice(-10) : d;
+  };
+
+  const countClientOrders = (c: ClientProfile) => {
+    const cDigits = normalizePhoneDigits(c.phone);
+    return orders.filter((o) => {
+      const oDigits = normalizePhoneDigits(o.clientPhone);
+      if (cDigits && oDigits && cDigits === oDigits) return true;
+      return o.clientName.trim().toLowerCase() === c.name.trim().toLowerCase();
+    }).length;
+  };
+
+  const handleSelectSavedClient = (c: ClientProfile) => {
+    setSelectedClient(c);
+    setClientName(c.name || '');
+    setClientPhone(c.phone || '');
+    setClientEmail(c.email || '');
+    setClientDocId(c.docId || '');
+    setClientAddress(c.address || '');
+    setClientSearch('');
+  };
+
+  const handleClearSelectedClient = () => {
+    setSelectedClient(null);
+    setClientName('');
+    setClientPhone('');
+    setClientEmail('');
+    setClientDocId('');
+    setClientAddress('');
+  };
+
+  const searchFilteredClients = useMemo(() => {
+    const q = clientSearch.trim().toLowerCase();
+    if (!q) return clients.slice(0, 6);
+    const qDigits = q.replace(/[^0-9]/g, '');
+    return clients
+      .filter((c) => {
+        const matchText =
+          c.name.toLowerCase().includes(q) ||
+          c.phone.toLowerCase().includes(q) ||
+          (c.docId || '').toLowerCase().includes(q) ||
+          (c.email || '').toLowerCase().includes(q);
+        const matchDigits = qDigits.length >= 3 && c.phone.replace(/[^0-9]/g, '').includes(qDigits);
+        return matchText || matchDigits;
+      })
+      .slice(0, 8);
+  }, [clients, clientSearch]);
+
+  const inlineSuggestedClients = useMemo(() => {
+    if (isEditing || selectedClient) return [];
+    const nameQ = clientName.trim().toLowerCase();
+    const phoneDigits = clientPhone.replace(/[^0-9]/g, '');
+    if (nameQ.length < 3 && phoneDigits.length < 4) return [];
+
+    return clients
+      .filter((c) => {
+        const matchName = nameQ.length >= 3 && c.name.toLowerCase().includes(nameQ);
+        const matchPhone =
+          phoneDigits.length >= 4 && c.phone.replace(/[^0-9]/g, '').includes(phoneDigits);
+        return matchName || matchPhone;
+      })
+      .slice(0, 4);
+  }, [isEditing, selectedClient, clientName, clientPhone, clients]);
+
+  const selectedClientPastDevices = useMemo(() => {
+    const refPhone = normalizePhoneDigits(selectedClient?.phone || clientPhone);
+    const refName = (selectedClient?.name || clientName).trim().toLowerCase();
+    if (!refPhone && !refName) return [];
+
+    const seen = new Set<string>();
+    const devices: RepairOrder[] = [];
+    for (const o of orders) {
+      const oDigits = normalizePhoneDigits(o.clientPhone);
+      const matches =
+        (refPhone && oDigits && refPhone === oDigits) ||
+        (refName && o.clientName.trim().toLowerCase() === refName);
+      if (!matches) continue;
+      const key = `${o.deviceType}|${o.brand}|${o.model}|${o.serialOrImei}`.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        devices.push(o);
+      }
+    }
+    return devices.slice(0, 4);
+  }, [selectedClient, clientPhone, clientName, orders]);
 
   const toggleAccessory = (acc: string) => {
     if (accessories.includes(acc)) {
@@ -162,7 +279,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             (Number(laborCost) || 0) -
             (Number(discount) || 0)
         ),
-      paymentMethod: orderToEdit?.paymentMethod || 'efectivo',
+      paymentMethod,
       warrantyDays: Number(warrantyDays) || 90,
       trackingNotes: orderToEdit?.trackingNotes || [
         {
@@ -257,10 +374,127 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           {/* STEP 1: INFORMACIÓN DEL CLIENTE */}
           {activeStep === 1 && (
             <div className="space-y-4">
-              <div className="flex items-center gap-2 text-cyan-400 font-bold tracking-wider">
-                <User className="w-4 h-4" />
-                <span>PASO 1: DATOS DE CONTACTO DEL CLIENTE</span>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 text-cyan-400 font-bold tracking-wider">
+                  <User className="w-4 h-4" />
+                  <span>PASO 1: DATOS DE CONTACTO DEL CLIENTE</span>
+                </div>
+                {!isEditing && (
+                  <span className="text-[10px] text-emerald-300 bg-emerald-950/60 border border-emerald-500/30 px-2.5 py-0.5 rounded-full">
+                    Los datos se guardan automáticamente para futuras visitas
+                  </span>
+                )}
               </div>
+
+              {/* Saved Client Selector / Quick Reuse */}
+              {!isEditing && clients.length > 0 && (
+                <div className="rounded-2xl border border-cyan-500/25 bg-[#070b16] p-3.5 space-y-2.5">
+                  {selectedClient ? (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="p-2 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 shrink-0">
+                          <CheckCircle className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <div className="text-xs font-bold text-white flex items-center gap-2 flex-wrap">
+                            <span>Cliente Frecuente Cargado: {selectedClient.name}</span>
+                            <span className="text-[10px] px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-500/30">
+                              {countClientOrders(selectedClient)} orden(es) previa(s)
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-zinc-400">
+                            Sus datos se capturaron automáticamente. Presiona &quot;Siguiente&quot; para ingresar el nuevo equipo.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleClearSelectedClient}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#0b142c] hover:bg-zinc-800 border border-cyan-500/25 text-zinc-300 text-[11px] shrink-0 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Cambiar / Nuevo Cliente</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5" />
+                          ¿Ya nos visitó antes? Selecciona un cliente guardado ({clients.length}):
+                        </span>
+                      </div>
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-cyan-400 absolute left-3 top-2.5" />
+                        <input
+                          type="text"
+                          placeholder="Buscar cliente por nombre, teléfono, DNI/NIT o correo..."
+                          value={clientSearch}
+                          onChange={(e) => setClientSearch(e.target.value)}
+                          className="w-full pl-9 pr-8 py-2 rounded-xl border border-cyan-500/20 bg-[#091024] text-white text-xs outline-none focus:ring-1 focus:ring-cyan-400"
+                        />
+                        {clientSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setClientSearch('')}
+                            className="absolute right-2.5 top-2 text-zinc-400 hover:text-white"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {searchFilteredClients.length === 0 ? (
+                          <span className="text-[11px] text-zinc-500 italic">
+                            Sin coincidencias — llena los campos abajo y este cliente quedará guardado automáticamente.
+                          </span>
+                        ) : (
+                          searchFilteredClients.map((c) => {
+                            const prevCount = countClientOrders(c);
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => handleSelectSavedClient(c)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#0b142c] hover:bg-cyan-950/80 border border-cyan-500/25 hover:border-cyan-400/60 text-left transition cursor-pointer"
+                              >
+                                <span className="font-bold text-white text-[11px]">{c.name}</span>
+                                <span className="text-cyan-300 text-[10px]">• {c.phone}</span>
+                                {prevCount > 0 && (
+                                  <span className="text-[9px] px-1.5 py-0.2 rounded bg-cyan-500/20 text-cyan-200">
+                                    {prevCount} eq.
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Inline live match suggestions while typing */}
+              {inlineSuggestedClients.length > 0 && (
+                <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/35 p-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-emerald-300 font-bold">
+                    Coincidencia en clientes guardados (clic para autocompletar):
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {inlineSuggestedClients.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => handleSelectSavedClient(c)}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600/30 hover:bg-emerald-500/40 border border-emerald-400/50 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        ✓ {c.name} ({c.phone})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -340,6 +574,34 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <Smartphone className="w-4 h-4" />
                 <span>PASO 2: ESPECIFICACIONES DE HARDWARE & SEGURIDAD</span>
               </div>
+
+              {!isEditing && selectedClientPastDevices.length > 0 && (
+                <div className="p-3 rounded-xl bg-[#070b16] border border-cyan-500/20 space-y-1.5">
+                  <div className="text-[11px] text-cyan-300 font-bold flex items-center gap-1.5">
+                    <History className="w-3.5 h-3.5" />
+                    Equipos anteriores de {clientName} (opcional: clic para reutilizar, o captura un equipo nuevo abajo):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedClientPastDevices.map((prevOrd) => (
+                      <button
+                        key={prevOrd.id}
+                        type="button"
+                        onClick={() => {
+                          setDeviceType(prevOrd.deviceType);
+                          setBrand(prevOrd.brand);
+                          setModel(prevOrd.model);
+                          setSerialOrImei(prevOrd.serialOrImei || '');
+                          setColor(prevOrd.color || '');
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#0b142c] hover:bg-cyan-950 text-zinc-200 border border-cyan-500/25 text-[11px] cursor-pointer"
+                      >
+                        {prevOrd.brand} {prevOrd.model}
+                        {prevOrd.serialOrImei ? ` • ${prevOrd.serialOrImei}` : ''}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Quick Brand Pills */}
               <div>
@@ -575,9 +837,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <span>PASO 4: LIQUIDACIÓN PRELIMINAR & FIRMA DIGITAL</span>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-[#070b16] p-4 rounded-2xl border border-cyan-500/20">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-[#070b16] p-4 rounded-2xl border border-cyan-500/20">
                 <div>
-                  <label className="block text-zinc-400 mb-1">Mano de Obra ({currency}):</label>
+                  <label className="block text-zinc-400 mb-1">Costo / Mano de Obra ({currency}):</label>
                   <input
                     type="number"
                     min="0"
@@ -588,7 +850,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-zinc-400 mb-1">Abono Inicial ({currency}):</label>
+                  <label className="block text-zinc-400 mb-1">Anticipo / Abono Inicial ({currency}):</label>
                   <input
                     type="number"
                     min="0"
@@ -596,6 +858,22 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     onChange={(e) => setDepositPaid(Number(e.target.value))}
                     className="w-full rounded-xl border border-cyan-500/20 bg-[#091024] px-3 py-2 text-cyan-400 outline-none font-bold"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-zinc-400 mb-1">Método de Pago Anticipo:</label>
+                  <select
+                    value={paymentMethod}
+                    onChange={(e) => setPaymentMethod(e.target.value as NonNullable<RepairOrder['paymentMethod']>)}
+                    className="w-full rounded-xl border border-cyan-500/20 bg-[#091024] px-3 py-2 text-white outline-none"
+                  >
+                    <option value="efectivo">Efectivo</option>
+                    <option value="transferencia">Transferencia</option>
+                    <option value="deposito">Depósito</option>
+                    <option value="tarjeta">Tarjeta</option>
+                    <option value="nequi_daviplata">Billetera Digital</option>
+                    <option value="otro">Otro</option>
+                  </select>
                 </div>
 
                 <div>
@@ -617,6 +895,24 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     onChange={(e) => setEstimatedDeliveryDate(e.target.value)}
                     className="w-full rounded-xl border border-cyan-500/20 bg-[#091024] px-3 py-2 text-white outline-none"
                   />
+                </div>
+
+                <div className="flex flex-col justify-end">
+                  <div className="rounded-xl border border-cyan-500/25 bg-[#091024] px-3 py-2">
+                    <span className="block text-[10px] text-zinc-400">Saldo Pendiente Estimado:</span>
+                    <span className="text-sm font-mono font-extrabold text-amber-300">
+                      {formatCurrency(
+                        Math.max(
+                          0,
+                          (orderToEdit?.parts || []).reduce((s, p) => s + p.price * p.quantity, 0) +
+                            (Number(laborCost) || 0) -
+                            (Number(discount) || 0) -
+                            (Number(depositPaid) || 0)
+                        ),
+                        currency
+                      )}
+                    </span>
+                  </div>
                 </div>
               </div>
 
