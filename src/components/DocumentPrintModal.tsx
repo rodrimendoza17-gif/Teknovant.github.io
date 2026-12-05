@@ -18,26 +18,62 @@ import {
   Save,
   Eraser,
   Image as ImageIcon,
-  Check
+  Check,
+  Eye,
+  Edit3,
+  Download,
+  Loader2
 } from 'lucide-react';
 import { RepairOrder, Quote, Invoice, WorkshopSettings } from '../types/workshop';
-import { calculateOrderTotals, formatCurrency, openWhatsApp, generateWhatsAppMessage } from '../utils/whatsapp';
+import {
+  calculateOrderTotals,
+  formatCurrency,
+  openWhatsApp,
+  generateWhatsAppMessage,
+  generateInvoiceWhatsAppMessage
+} from '../utils/whatsapp';
+import type { SendWhatsAppPayload } from './WhatsAppSessionView';
 import {
   EditablePngRemisionSheet,
   EditablePngRemisionFields,
   buildInitialPngRemisionFields,
   parseAmountInput
 } from './EditablePngRemisionSheet';
+import {
+  EditablePngPaymentNoteSheet,
+  EditablePngPaymentNoteFields,
+  buildInitialPngPaymentNoteFields
+} from './EditablePngPaymentNoteSheet';
+import {
+  EditablePngQuoteSheet,
+  EditablePngQuoteFields,
+  buildInitialPngQuoteFields
+} from './EditablePngQuoteSheet';
+import {
+  renderPngRemisionComposite,
+  generatePngRemisionPdf,
+  renderPngPaymentNoteComposite,
+  generatePngPaymentNotePdf,
+  renderPngQuoteComposite,
+  generatePngQuotePdf,
+  generateStandardDocumentPdf,
+  triggerBlobDownload,
+  printCompositeImageCleanly
+} from '../utils/pdfExport';
 
 export type DocumentType = 'remision_entrada' | 'recibo_entrega' | 'factura' | 'cotizacion';
 
 interface DocumentPrintModalProps {
   type: DocumentType;
   order?: RepairOrder;
+  orders?: RepairOrder[];
   quote?: Quote;
   invoice?: Invoice;
   settings: WorkshopSettings;
   onUpdateOrder?: (updatedOrder: RepairOrder) => Promise<void> | void;
+  onUpdateQuote?: (updatedQuote: Quote) => Promise<void> | void;
+  whatsappConnected?: boolean;
+  onSendWhatsApp?: (payload: SendWhatsAppPayload) => Promise<void>;
   onClose: () => void;
 }
 
@@ -55,66 +91,302 @@ const REVERSE_PAYMENT_METHOD: Record<string, NonNullable<RepairOrder['paymentMet
 export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
   type,
   order,
+  orders = [],
   quote,
   invoice,
   settings,
   onUpdateOrder,
+  onUpdateQuote,
+  whatsappConnected = false,
+  onSendWhatsApp,
   onClose
 }) => {
+  const isIntakeRemisionPng = type === 'remision_entrada';
+  const isPaymentNotePng = type === 'recibo_entrega' || type === 'factura';
+  const isQuotePng = type === 'cotizacion';
+  const isOfficialPngType = isIntakeRemisionPng || isPaymentNotePng || isQuotePng;
+
+  const linkedOrder =
+    order ||
+    (invoice
+      ? orders.find(
+          (o) =>
+            (invoice.orderId && o.id === invoice.orderId) ||
+            (invoice.orderNumber && o.orderNumber === invoice.orderNumber)
+        )
+      : undefined);
+
   const [printFormat, setPrintFormat] = useState<'png_oficial' | 'a4' | 'ticket'>(
-    type === 'remision_entrada' ? 'png_oficial' : 'a4'
+    isOfficialPngType ? 'png_oficial' : 'a4'
   );
   const currency = settings.currency || '$';
-  const totals = order ? calculateOrderTotals(order) : null;
+  const totals = linkedOrder ? calculateOrderTotals(linkedOrder) : null;
 
   const [pngFields, setPngFields] = useState<EditablePngRemisionFields>(() =>
-    buildInitialPngRemisionFields(order, totals?.total, totals?.balanceDue)
+    buildInitialPngRemisionFields(linkedOrder, totals?.total, totals?.balanceDue)
+  );
+  const [paymentNoteFields, setPaymentNoteFields] = useState<EditablePngPaymentNoteFields>(() =>
+    buildInitialPngPaymentNoteFields({
+      order: linkedOrder,
+      invoice,
+      totalAmount: totals?.total,
+      balanceDueAmount: totals?.balanceDue,
+      settings,
+    })
+  );
+  const [quoteFields, setQuoteFields] = useState<EditablePngQuoteFields>(() =>
+    buildInitialPngQuoteFields({ quote, settings })
   );
   const [pngDirty, setPngDirty] = useState(false);
   const [savingPngOrder, setSavingPngOrder] = useState(false);
   const [savedPngFeedback, setSavedPngFeedback] = useState(false);
 
+  // Print preview & PDF export state
+  const [isPrintPreview, setIsPrintPreview] = useState(false);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [pdfBusy, setPdfBusy] = useState<'preview' | 'download' | 'print' | 'whatsapp' | null>(null);
+  const [pdfNotice, setPdfNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
   useEffect(() => {
-    setPrintFormat(type === 'remision_entrada' ? 'png_oficial' : 'a4');
-    const nextTotals = order ? calculateOrderTotals(order) : null;
-    setPngFields(buildInitialPngRemisionFields(order, nextTotals?.total, nextTotals?.balanceDue));
+    setPrintFormat(isOfficialPngType ? 'png_oficial' : 'a4');
+    const nextTotals = linkedOrder ? calculateOrderTotals(linkedOrder) : null;
+    setPngFields(buildInitialPngRemisionFields(linkedOrder, nextTotals?.total, nextTotals?.balanceDue));
+    setPaymentNoteFields(
+      buildInitialPngPaymentNoteFields({
+        order: linkedOrder,
+        invoice,
+        totalAmount: nextTotals?.total,
+        balanceDueAmount: nextTotals?.balanceDue,
+        settings,
+      })
+    );
+    setQuoteFields(buildInitialPngQuoteFields({ quote, settings }));
     setPngDirty(false);
     setSavedPngFeedback(false);
+    setIsPrintPreview(false);
+    setPreviewImageUrl(null);
+    setPdfNotice(null);
   }, [
     type,
-    order?.id,
-    order?.createdAt,
-    order?.depositPaid,
-    order?.laborCost,
-    order?.paymentMethod,
-    order?.signatureEntryUrl,
-    order?.reportedFault,
-    order?.physicalCondition,
-    order?.clientName,
-    order?.clientPhone,
-    order?.brand,
-    order?.model,
-    order?.serialOrImei,
-    order?.technicianAssigned,
+    isOfficialPngType,
+    linkedOrder?.id,
+    linkedOrder?.status,
+    linkedOrder?.deliveredAt,
+    linkedOrder?.createdAt,
+    linkedOrder?.depositPaid,
+    linkedOrder?.laborCost,
+    linkedOrder?.paymentMethod,
+    linkedOrder?.signatureEntryUrl,
+    linkedOrder?.signatureDeliveryUrl,
+    linkedOrder?.reportedFault,
+    linkedOrder?.physicalCondition,
+    linkedOrder?.clientName,
+    linkedOrder?.clientPhone,
+    linkedOrder?.brand,
+    linkedOrder?.model,
+    linkedOrder?.serialOrImei,
+    linkedOrder?.technicianAssigned,
+    invoice?.id,
+    invoice?.paymentStatus,
+    invoice?.total,
+    quote?.id,
+    quote?.quoteNumber,
+    quote?.total,
+    quote?.laborCost,
+    quote?.discount,
+    quote?.clientName,
+    quote?.clientPhone,
+    quote?.deviceDescription,
+    quote?.issueDescription,
+    quote?.notes,
+    quote?.quoteSource,
+    quote?.estimatedTime,
   ]);
 
-  const handlePrint = () => {
+  const effectiveFormat: 'png_oficial' | 'a4' | 'ticket' =
+    isOfficialPngType && printFormat === 'a4' ? 'png_oficial' : printFormat;
+
+  const buildCurrentPdfResult = async () => {
+    if (isIntakeRemisionPng && effectiveFormat === 'png_oficial') {
+      return generatePngRemisionPdf(pngFields);
+    }
+    if (isPaymentNotePng && effectiveFormat === 'png_oficial') {
+      return generatePngPaymentNotePdf(paymentNoteFields);
+    }
+    if (isQuotePng && effectiveFormat === 'png_oficial') {
+      return generatePngQuotePdf(quoteFields);
+    }
+    return generateStandardDocumentPdf({
+      type,
+      format: effectiveFormat === 'ticket' ? 'ticket' : 'a4',
+      order: linkedOrder,
+      quote,
+      invoice,
+      settings,
+    });
+  };
+
+  const handleTogglePreview = async () => {
+    if (isPrintPreview) {
+      setIsPrintPreview(false);
+      return;
+    }
+    setPdfNotice(null);
+    if (effectiveFormat === 'png_oficial' && isOfficialPngType) {
+      setPdfBusy('preview');
+      try {
+        const { previewPngUrl } = isPaymentNotePng
+          ? await renderPngPaymentNoteComposite(paymentNoteFields)
+          : isQuotePng
+          ? await renderPngQuoteComposite(quoteFields)
+          : await renderPngRemisionComposite(pngFields);
+        setPreviewImageUrl(previewPngUrl);
+        setIsPrintPreview(true);
+      } catch (err: unknown) {
+        setPdfNotice({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'No se pudo generar la vista previa.',
+        });
+      } finally {
+        setPdfBusy(null);
+      }
+    } else {
+      setIsPrintPreview(true);
+    }
+  };
+
+  const handleDownloadPdf = async () => {
+    setPdfBusy('download');
+    setPdfNotice(null);
+    try {
+      const pdf = await buildCurrentPdfResult();
+      if (pdf.previewImageUrl) {
+        setPreviewImageUrl(pdf.previewImageUrl);
+      }
+      triggerBlobDownload(pdf.blob, pdf.filename);
+      URL.revokeObjectURL(pdf.blobUrl);
+      setPdfNotice({
+        kind: 'ok',
+        text: `PDF guardado en tu PC: ${pdf.filename}`,
+      });
+    } catch (err: unknown) {
+      setPdfNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'No se pudo generar el archivo PDF.',
+      });
+    } finally {
+      setPdfBusy(null);
+    }
+  };
+
+  const handlePrint = async () => {
+    setPdfNotice(null);
+    if (effectiveFormat === 'png_oficial' && isOfficialPngType) {
+      setPdfBusy('print');
+      try {
+        const { previewPngUrl } = isPaymentNotePng
+          ? await renderPngPaymentNoteComposite(paymentNoteFields)
+          : isQuotePng
+          ? await renderPngQuoteComposite(quoteFields)
+          : await renderPngRemisionComposite(pngFields);
+        setPreviewImageUrl(previewPngUrl);
+        const printed = await printCompositeImageCleanly(previewPngUrl, docTitle);
+        if (!printed) {
+          window.print();
+        }
+      } catch {
+        window.print();
+      } finally {
+        setPdfBusy(null);
+      }
+      return;
+    }
+
+    // Standard A4 or 80mm Ticket print via @media print isolated rules
     window.print();
   };
 
-  const handleShareWhatsApp = () => {
+  const handleShareWhatsApp = async () => {
+    setPdfNotice(null);
+    let targetPhone = '';
+    let targetName = 'Cliente';
+    let msg = '';
+    let category: 'cotizacion' | 'factura' | 'seguimiento' | 'manual' = 'seguimiento';
+    let referenceNumber = docNumber;
+
     if (type === 'cotizacion' && quote) {
-      const msg = generateWhatsAppMessage('cotizacion', undefined, quote, settings);
-      openWhatsApp(quote.clientPhone, msg);
-    } else if (type === 'remision_entrada' && order) {
-      const msg = generateWhatsAppMessage('remision_entrada', order, undefined, settings);
-      openWhatsApp(order.clientPhone, msg);
-    } else if (type === 'recibo_entrega' && order) {
-      const msg = generateWhatsAppMessage('entrega_recibo', order, undefined, settings);
-      openWhatsApp(order.clientPhone, msg);
-    } else if (order) {
-      const msg = generateWhatsAppMessage('actualizacion_estado', order, undefined, settings);
-      openWhatsApp(order.clientPhone, msg);
+      targetPhone = quoteFields.clientPhone || quote.clientPhone;
+      targetName = quoteFields.clientName || quote.clientName;
+      msg = generateWhatsAppMessage('cotizacion', undefined, quote, settings);
+      category = 'cotizacion';
+      referenceNumber = quoteFields.folio || quote.quoteNumber;
+    } else if (type === 'remision_entrada' && linkedOrder) {
+      targetPhone = pngFields.clientPhone || linkedOrder.clientPhone;
+      targetName = pngFields.clientName || linkedOrder.clientName;
+      msg = generateWhatsAppMessage('remision_entrada', linkedOrder, undefined, settings);
+      category = 'seguimiento';
+      referenceNumber = pngFields.folio || linkedOrder.orderNumber;
+    } else if (type === 'recibo_entrega' && linkedOrder) {
+      targetPhone = paymentNoteFields.clientPhone || linkedOrder.clientPhone;
+      targetName = paymentNoteFields.clientName || linkedOrder.clientName;
+      msg = generateWhatsAppMessage('entrega_recibo', linkedOrder, undefined, settings);
+      category = 'seguimiento';
+      referenceNumber = paymentNoteFields.folio || linkedOrder.orderNumber;
+    } else if (type === 'factura' && invoice) {
+      targetPhone = paymentNoteFields.clientPhone || invoice.clientPhone;
+      targetName = paymentNoteFields.clientName || invoice.clientName;
+      msg = generateInvoiceWhatsAppMessage(invoice, settings);
+      category = 'factura';
+      referenceNumber = invoice.invoiceNumber;
+    } else if (linkedOrder) {
+      targetPhone = linkedOrder.clientPhone;
+      targetName = linkedOrder.clientName;
+      msg = generateWhatsAppMessage('actualizacion_estado', linkedOrder, undefined, settings);
+      category = 'seguimiento';
+      referenceNumber = linkedOrder.orderNumber;
+    }
+
+    if (!targetPhone) return;
+
+    if (whatsappConnected && onSendWhatsApp) {
+      setPdfBusy('whatsapp');
+      try {
+        const pdf = await buildCurrentPdfResult();
+        URL.revokeObjectURL(pdf.blobUrl);
+        await onSendWhatsApp({
+          toPhone: targetPhone,
+          clientName: targetName,
+          message: msg,
+          category,
+          referenceNumber,
+          pdfBase64: pdf.base64,
+          pdfFileName: pdf.filename,
+        });
+        setPdfNotice({
+          kind: 'ok',
+          text: `PDF ${pdf.filename} enviado por WhatsApp a ${targetName}.`,
+        });
+      } catch (err: unknown) {
+        setPdfNotice({
+          kind: 'err',
+          text: err instanceof Error ? err.message : 'Error enviando PDF por WhatsApp.',
+        });
+      } finally {
+        setPdfBusy(null);
+      }
+    } else {
+      try {
+        const pdf = await buildCurrentPdfResult();
+        triggerBlobDownload(pdf.blob, pdf.filename);
+        URL.revokeObjectURL(pdf.blobUrl);
+        setPdfNotice({
+          kind: 'ok',
+          text: `PDF descargado (${pdf.filename}) para adjuntarlo en el chat de WhatsApp.`,
+        });
+      } catch {
+        // continue to open WhatsApp text
+      }
+      openWhatsApp(targetPhone, msg);
     }
   };
 
@@ -146,33 +418,115 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     setSavedPngFeedback(false);
   };
 
+  const handlePaymentNoteFieldsChange = (next: EditablePngPaymentNoteFields) => {
+    setPaymentNoteFields(next);
+    setPngDirty(true);
+    setSavedPngFeedback(false);
+  };
+
+  const handleQuoteFieldsChange = (next: EditablePngQuoteFields) => {
+    setQuoteFields(next);
+    setPngDirty(true);
+    setSavedPngFeedback(false);
+  };
+
   const handleResetPngFromOrder = () => {
-    setPngFields(buildInitialPngRemisionFields(order, totals?.total, totals?.balanceDue));
+    if (isPaymentNotePng) {
+      setPaymentNoteFields(
+        buildInitialPngPaymentNoteFields({
+          order: linkedOrder,
+          invoice,
+          totalAmount: totals?.total,
+          balanceDueAmount: totals?.balanceDue,
+          settings,
+        })
+      );
+    } else if (isQuotePng) {
+      setQuoteFields(buildInitialPngQuoteFields({ quote, settings }));
+    } else {
+      setPngFields(buildInitialPngRemisionFields(linkedOrder, totals?.total, totals?.balanceDue));
+    }
     setPngDirty(false);
   };
 
   const handleClearPngToBlank = () => {
-    setPngFields(buildInitialPngRemisionFields(undefined));
+    if (isPaymentNotePng) {
+      setPaymentNoteFields(buildInitialPngPaymentNoteFields({ settings }));
+    } else if (isQuotePng) {
+      setQuoteFields(buildInitialPngQuoteFields({ settings }));
+    } else {
+      setPngFields(buildInitialPngRemisionFields(undefined));
+    }
     setPngDirty(false);
   };
 
   const handleSavePngEditsToOrder = async () => {
-    if (!order || !onUpdateOrder) return;
+    if (isQuotePng && quote && onUpdateQuote) {
+      setSavingPngOrder(true);
+      try {
+        const nextLabor = parseAmountInput(quoteFields.laborCost);
+        const nextDiscount = parseAmountInput(quoteFields.discount);
+        const nextTotal = parseAmountInput(quoteFields.totalCost);
+        const updatedQuote: Quote = {
+          ...quote,
+          quoteNumber: quoteFields.folio.trim() || quote.quoteNumber,
+          clientName: quoteFields.clientName.trim() || quote.clientName,
+          clientPhone: quoteFields.clientPhone.trim() || quote.clientPhone,
+          deviceDescription: quoteFields.deviceOrService.trim() || quote.deviceDescription,
+          issueDescription: quoteFields.faultOrRequest.trim() || quote.issueDescription,
+          laborCost: nextLabor,
+          discount: nextDiscount,
+          total: nextTotal,
+          estimatedTime: quoteFields.estimatedTime.trim() || quote.estimatedTime,
+        };
+        await onUpdateQuote(updatedQuote);
+        setPngDirty(false);
+        setSavedPngFeedback(true);
+      } finally {
+        setSavingPngOrder(false);
+      }
+      return;
+    }
+
+    if (!linkedOrder || !onUpdateOrder) return;
     setSavingPngOrder(true);
     try {
+      if (isPaymentNotePng) {
+        const normalizedPaymentKey = paymentNoteFields.paymentMethod.trim().toLowerCase();
+        const mappedPayment =
+          REVERSE_PAYMENT_METHOD[normalizedPaymentKey] || linkedOrder.paymentMethod || 'efectivo';
+        const nextDeposit = parseAmountInput(paymentNoteFields.previousDeposit);
+        const updatedOrder: RepairOrder = {
+          ...linkedOrder,
+          clientName: paymentNoteFields.clientName.trim() || linkedOrder.clientName,
+          clientPhone: paymentNoteFields.clientPhone.trim() || linkedOrder.clientPhone,
+          brand: paymentNoteFields.brand.trim() || linkedOrder.brand,
+          model: paymentNoteFields.model.trim() || linkedOrder.model,
+          serialOrImei: paymentNoteFields.serialOrImei.trim(),
+          depositPaid: nextDeposit,
+          paymentMethod: mappedPayment,
+          signatureDeliveryUrl: paymentNoteFields.clientSignatureUrl,
+          technicianAssigned: paymentNoteFields.technician.trim() || linkedOrder.technicianAssigned,
+        };
+        await onUpdateOrder(updatedOrder);
+        setPngDirty(false);
+        setSavedPngFeedback(true);
+        return;
+      }
+
       const nextDeposit = parseAmountInput(pngFields.depositPaid);
       const nextEstimatedTotal = parseAmountInput(pngFields.estimatedCost);
-      const partsSubtotal = (order.parts || []).reduce((s, p) => s + p.price * p.quantity, 0);
-      const taxFactor = 1 + (order.taxPercent || 0) / 100;
+      const partsSubtotal = (linkedOrder.parts || []).reduce((s, p) => s + p.price * p.quantity, 0);
+      const taxFactor = 1 + (linkedOrder.taxPercent || 0) / 100;
       const targetPreTaxSubtotal = taxFactor > 0 ? nextEstimatedTotal / taxFactor : nextEstimatedTotal;
       const nextLaborCost = Math.max(
         0,
-        Math.round((targetPreTaxSubtotal + (order.discount || 0) - partsSubtotal) * 100) / 100
+        Math.round((targetPreTaxSubtotal + (linkedOrder.discount || 0) - partsSubtotal) * 100) / 100
       );
 
       const normalizedPaymentKey = pngFields.paymentMethod.trim().toLowerCase();
       const mappedPayment =
-        REVERSE_PAYMENT_METHOD[normalizedPaymentKey] || order.paymentMethod || 'efectivo';
+        REVERSE_PAYMENT_METHOD[normalizedPaymentKey] || linkedOrder.paymentMethod || 'efectivo';
 
       const parsedAccessories = pngFields.accessories
         .split(',')
@@ -180,22 +534,22 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
         .filter((s) => Boolean(s) && s.toLowerCase() !== 'ninguno');
 
       const updatedOrder: RepairOrder = {
-        ...order,
-        orderNumber: pngFields.folio.trim() || order.orderNumber,
-        clientName: pngFields.clientName.trim() || order.clientName,
-        clientPhone: pngFields.clientPhone.trim() || order.clientPhone,
-        brand: pngFields.brand.trim() || order.brand,
-        model: pngFields.model.trim() || order.model,
+        ...linkedOrder,
+        orderNumber: pngFields.folio.trim() || linkedOrder.orderNumber,
+        clientName: pngFields.clientName.trim() || linkedOrder.clientName,
+        clientPhone: pngFields.clientPhone.trim() || linkedOrder.clientPhone,
+        brand: pngFields.brand.trim() || linkedOrder.brand,
+        model: pngFields.model.trim() || linkedOrder.model,
         serialOrImei: pngFields.serialOrImei.trim(),
         accessories: parsedAccessories,
-        reportedFault: pngFields.reportedFault.trim() || order.reportedFault,
+        reportedFault: pngFields.reportedFault.trim() || linkedOrder.reportedFault,
         physicalCondition: pngFields.physicalCondition.trim(),
-        technicalDiagnostic: pngFields.requestedService.trim() || order.technicalDiagnostic,
+        technicalDiagnostic: pngFields.requestedService.trim() || linkedOrder.technicalDiagnostic,
         laborCost: nextLaborCost,
         depositPaid: nextDeposit,
         paymentMethod: mappedPayment,
         signatureEntryUrl: pngFields.clientSignatureUrl,
-        technicianAssigned: pngFields.receivedBy.trim() || order.technicianAssigned,
+        technicianAssigned: pngFields.receivedBy.trim() || linkedOrder.technicianAssigned,
       };
 
       await onUpdateOrder(updatedOrder);
@@ -207,8 +561,8 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto print:p-0 print:bg-white print:static">
-      <div className="relative w-full max-w-4xl bg-white dark:bg-zinc-900 rounded-xl shadow-2xl flex flex-col max-h-[96vh] print:max-h-none print:shadow-none print:w-full print:rounded-none">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-2 sm:p-4 overflow-y-auto print:p-0 print:bg-white print:static print:backdrop-blur-none print:overflow-visible">
+      <div className="relative w-full max-w-4xl bg-white dark:bg-zinc-900 rounded-xl shadow-2xl flex flex-col max-h-[96vh] print:max-h-none print:shadow-none print:w-full print:rounded-none print:overflow-visible">
         
         {/* Modal Toolbar (hidden when printing) */}
         <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 px-4 py-2.5 bg-zinc-50 dark:bg-zinc-950 rounded-t-xl print:hidden">
@@ -227,57 +581,131 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* Format toggle: Official Editable PNG (for Remision), Letter Classic, or 80mm receipt */}
-            <div className="hidden sm:flex items-center bg-zinc-200 dark:bg-zinc-800 rounded-lg p-0.5 text-xs font-medium">
-              {type === 'remision_entrada' && (
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+            {/* Format toggle: Official PNG + Ticket on Remision & Nota de Pago; Hoja Carta + Ticket on Cotizacion */}
+            <div className="flex items-center bg-zinc-200 dark:bg-zinc-800 rounded-lg p-0.5 text-xs font-medium">
+              {isOfficialPngType ? (
                 <button
                   type="button"
-                  onClick={() => setPrintFormat('png_oficial')}
+                  onClick={() => {
+                    setPrintFormat('png_oficial');
+                    setIsPrintPreview(false);
+                  }}
                   className={`flex items-center gap-1 px-2.5 py-1 rounded-md transition cursor-pointer ${
-                    printFormat === 'png_oficial'
+                    effectiveFormat === 'png_oficial'
                       ? 'bg-blue-600 text-white shadow-xs font-semibold'
                       : 'text-zinc-600 dark:text-zinc-400'
                   }`}
                 >
                   <ImageIcon className="w-3.5 h-3.5" />
-                  Formato Oficial PNG
+                  {isPaymentNotePng
+                    ? 'Nota de Pago PNG'
+                    : isQuotePng
+                    ? 'Cotización Oficial PNG'
+                    : 'Formato Oficial PNG'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPrintFormat('a4');
+                    setIsPrintPreview(false);
+                  }}
+                  className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+                    effectiveFormat === 'a4'
+                      ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs'
+                      : 'text-zinc-600 dark:text-zinc-400'
+                  }`}
+                >
+                  Hoja Carta / A4
                 </button>
               )}
+
               <button
                 type="button"
-                onClick={() => setPrintFormat('a4')}
-                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${printFormat === 'a4' ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs' : 'text-zinc-600 dark:text-zinc-400'}`}
-              >
-                Hoja Carta / A4
-              </button>
-              <button
-                type="button"
-                onClick={() => setPrintFormat('ticket')}
-                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${printFormat === 'ticket' ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs' : 'text-zinc-600 dark:text-zinc-400'}`}
+                onClick={() => {
+                  setPrintFormat('ticket');
+                  setIsPrintPreview(false);
+                }}
+                className={`px-2.5 py-1 rounded-md transition cursor-pointer ${
+                  effectiveFormat === 'ticket'
+                    ? 'bg-white dark:bg-zinc-750 text-zinc-900 dark:text-white shadow-xs'
+                    : 'text-zinc-600 dark:text-zinc-400'
+                }`}
               >
                 Ticket 80mm
               </button>
             </div>
 
             <button
+              type="button"
+              onClick={handleTogglePreview}
+              disabled={pdfBusy === 'preview'}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition shadow-xs cursor-pointer ${
+                isPrintPreview
+                  ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                  : 'bg-zinc-800 hover:bg-zinc-700 text-cyan-300 border border-cyan-500/30'
+              }`}
+              title="Vista previa exacta del archivo a imprimir o guardar"
+            >
+              {pdfBusy === 'preview' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : isPrintPreview ? (
+                <Edit3 className="w-3.5 h-3.5" />
+              ) : (
+                <Eye className="w-3.5 h-3.5" />
+              )}
+              <span>{isPrintPreview ? 'Seguir Editando' : 'Vista Previa'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={pdfBusy === 'download'}
+              className="flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition shadow-xs cursor-pointer"
+              title="Descargar archivo PDF en tu PC como prueba"
+            >
+              {pdfBusy === 'download' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>Guardar PDF</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleShareWhatsApp}
-              className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-medium transition shadow-xs"
-              title="Compartir por WhatsApp"
+              disabled={pdfBusy === 'whatsapp'}
+              className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg text-xs font-medium transition shadow-xs cursor-pointer"
+              title={whatsappConnected ? 'Enviar PDF directo por WhatsApp' : 'Descargar PDF y abrir WhatsApp'}
             >
-              <Share2 className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">WhatsApp</span>
+              {pdfBusy === 'whatsapp' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Share2 className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {whatsappConnected ? 'Enviar PDF WhatsApp' : 'WhatsApp'}
+              </span>
             </button>
 
             <button
+              type="button"
               onClick={handlePrint}
-              className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition shadow-xs"
+              disabled={pdfBusy === 'print'}
+              className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold transition shadow-xs cursor-pointer"
             >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Imprimir / Guardar PDF</span>
+              {pdfBusy === 'print' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Printer className="w-3.5 h-3.5" />
+              )}
+              <span>Imprimir</span>
             </button>
 
             <button
+              type="button"
               onClick={onClose}
               className="p-1.5 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 rounded-lg hover:bg-zinc-200 dark:hover:bg-zinc-800 transition"
             >
@@ -286,21 +714,45 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
           </div>
         </div>
 
+        {/* Status notice banner (PDF saved / sent / error) */}
+        {pdfNotice && (
+          <div
+            className={`px-4 py-2 border-b text-xs font-medium flex items-center justify-between gap-2 print:hidden ${
+              pdfNotice.kind === 'ok'
+                ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-200'
+                : 'bg-rose-950/90 border-rose-500/40 text-rose-200'
+            }`}
+          >
+            <span>{pdfNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setPdfNotice(null)}
+              className="text-xs opacity-75 hover:opacity-100"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* Editable PNG Controls Bar */}
-        {type === 'remision_entrada' && printFormat === 'png_oficial' && (
+        {isOfficialPngType && effectiveFormat === 'png_oficial' && !isPrintPreview && (
           <div className="px-4 py-2 border-b border-zinc-200 dark:border-zinc-800 bg-blue-50/90 dark:bg-[#091229] flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
             <span className="text-blue-900 dark:text-cyan-200 font-medium">
-              Haz clic sobre cualquier línea del formato para editar datos, anticipo o firma antes de imprimir.
+              {isPaymentNotePng
+                ? 'Haz clic sobre cualquier campo de la Nota de Pago para editar montos, método o firma antes de guardar o enviar PDF.'
+                : isQuotePng
+                ? 'Haz clic sobre cualquier campo de la Cotización Oficial para editar conceptos, montos, vigencia o firma antes de guardar o enviar PDF.'
+                : 'Haz clic sobre cualquier línea del formato para editar datos, anticipo o firma. Usa "Vista Previa" para ver el archivo final antes de imprimir o guardar PDF.'}
             </span>
             <div className="flex items-center gap-2">
-              {order && (
+              {(linkedOrder || invoice || quote) && (
                 <button
                   type="button"
                   onClick={handleResetPngFromOrder}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer"
                 >
                   <RotateCcw className="w-3 h-3" />
-                  Restaurar de Orden
+                  Restaurar Datos
                 </button>
               )}
               <button
@@ -311,49 +763,108 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
                 <Eraser className="w-3 h-3" />
                 Dejar en Blanco
               </button>
-              {order && onUpdateOrder && (pngDirty || savedPngFeedback) && (
-                <button
-                  type="button"
-                  disabled={savingPngOrder || !pngDirty}
-                  onClick={handleSavePngEditsToOrder}
-                  className={`inline-flex items-center gap-1 px-3 py-1 rounded-md font-bold transition cursor-pointer ${
-                    savedPngFeedback && !pngDirty
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-cyan-600 hover:bg-cyan-500 text-white'
-                  }`}
-                >
-                  {savedPngFeedback && !pngDirty ? (
-                    <>
-                      <Check className="w-3 h-3" />
-                      Guardado en Orden
-                    </>
-                  ) : (
-                    <>
-                      <Save className="w-3 h-3" />
-                      {savingPngOrder ? 'Guardando...' : 'Guardar Cambios en Orden'}
-                    </>
-                  )}
-                </button>
-              )}
+              {((linkedOrder && onUpdateOrder) || (isQuotePng && quote && onUpdateQuote)) &&
+                (pngDirty || savedPngFeedback) && (
+                  <button
+                    type="button"
+                    disabled={savingPngOrder || !pngDirty}
+                    onClick={handleSavePngEditsToOrder}
+                    className={`inline-flex items-center gap-1 px-3 py-1 rounded-md font-bold transition cursor-pointer ${
+                      savedPngFeedback && !pngDirty
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-cyan-600 hover:bg-cyan-500 text-white'
+                    }`}
+                  >
+                    {savedPngFeedback && !pngDirty ? (
+                      <>
+                        <Check className="w-3 h-3" />
+                        {isQuotePng ? 'Cotización Guardada' : 'Guardado en Orden'}
+                      </>
+                    ) : (
+                      <>
+                        <Save className="w-3 h-3" />
+                        {savingPngOrder
+                          ? 'Guardando...'
+                          : isQuotePng
+                          ? 'Guardar Cambios en Cotización'
+                          : 'Guardar Cambios en Orden'}
+                      </>
+                    )}
+                  </button>
+                )}
+            </div>
+          </div>
+        )}
+
+        {/* Print Preview Bar */}
+        {isPrintPreview && (
+          <div className="px-4 py-2 border-b border-amber-500/30 bg-amber-950/80 text-amber-100 flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            <span className="flex items-center gap-1.5 font-medium">
+              <Eye className="w-4 h-4 text-amber-300" />
+              Vista Previa Final — Así exactamente saldrá impresa la hoja o el archivo PDF en tu PC.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                disabled={pdfBusy === 'download'}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-bold cursor-pointer"
+              >
+                <Download className="w-3 h-3" />
+                Guardar PDF
+              </button>
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-bold cursor-pointer"
+              >
+                <Printer className="w-3 h-3" />
+                Imprimir Ahora
+              </button>
             </div>
           </div>
         )}
 
         {/* Scrollable Printable Document Container */}
-        <div className="p-3 sm:p-5 overflow-y-auto flex-1 bg-zinc-100 dark:bg-zinc-950 flex justify-center print:p-0 print:bg-white print:overflow-visible">
-          {type === 'remision_entrada' && printFormat === 'png_oficial' ? (
-            <div
-              id="printable-document"
-              className="printable-png-sheet bg-white shadow-xl border border-zinc-300 print:border-none print:shadow-none w-full max-w-[780px]"
-            >
-              <EditablePngRemisionSheet fields={pngFields} onChange={handlePngFieldsChange} />
-            </div>
+        <div className="p-3 sm:p-5 overflow-y-auto flex-1 bg-zinc-200 dark:bg-zinc-950 flex justify-center print:p-0 print:bg-white print:overflow-visible">
+          {isOfficialPngType && effectiveFormat === 'png_oficial' ? (
+            isPrintPreview && previewImageUrl ? (
+              <div
+                id="printable-document"
+                className="printable-png-sheet bg-white shadow-2xl border border-zinc-300 print:border-none print:shadow-none w-full max-w-[780px] p-2 sm:p-4 flex items-center justify-center"
+              >
+                <img
+                  src={previewImageUrl}
+                  alt="Vista Previa Oficial TEKNOVANT"
+                  className="w-full h-auto block border border-zinc-200 print:border-none"
+                />
+              </div>
+            ) : (
+              <div
+                id="printable-document"
+                className="printable-png-sheet bg-white shadow-xl border border-zinc-300 print:border-none print:shadow-none w-full max-w-[780px]"
+              >
+                {isPaymentNotePng ? (
+                  <EditablePngPaymentNoteSheet
+                    fields={paymentNoteFields}
+                    onChange={handlePaymentNoteFieldsChange}
+                  />
+                ) : isQuotePng ? (
+                  <EditablePngQuoteSheet
+                    fields={quoteFields}
+                    onChange={handleQuoteFieldsChange}
+                  />
+                ) : (
+                  <EditablePngRemisionSheet fields={pngFields} onChange={handlePngFieldsChange} />
+                )}
+              </div>
+            )
           ) : (
           /* Printable Sheet: strictly bounded for clean single-page letter/A4 printing */
           <div
             id="printable-document"
             className={`bg-white text-zinc-900 shadow-lg border border-zinc-200 print:border-none print:shadow-none transition-all ${
-              printFormat === 'ticket'
+              effectiveFormat === 'ticket'
                 ? 'w-full max-w-[380px] p-4 text-xs font-mono'
                 : 'w-full max-w-3xl p-5 sm:p-6 print:p-2 text-xs leading-normal'
             }`}

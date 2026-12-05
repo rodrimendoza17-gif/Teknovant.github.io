@@ -49,6 +49,10 @@ import { ClientPortalView } from './components/ClientPortalView';
 import { WhatsAppSessionView, SendWhatsAppPayload } from './components/WhatsAppSessionView';
 import { ClientsView } from './components/ClientsView';
 import type { AppliedAIQuotePayload } from './components/AIMarketQuotePanel';
+import { buildInitialPngRemisionFields } from './components/EditablePngRemisionSheet';
+import { buildInitialPngQuoteFields } from './components/EditablePngQuoteSheet';
+import { generatePngRemisionPdf, generatePngQuotePdf } from './utils/pdfExport';
+import { calculateOrderTotals, generateWhatsAppMessage } from './utils/whatsapp';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -252,7 +256,15 @@ export default function App() {
     setClients(res.clients);
   };
 
-  const handleSaveOrder = async (order: RepairOrder, shouldPrint: boolean = false) => {
+  const handleSaveOrder = async (
+    order: RepairOrder,
+    shouldPrintOrOpts: boolean | { shouldPrint?: boolean; sendWhatsAppPdf?: boolean } = false
+  ) => {
+    const opts =
+      typeof shouldPrintOrOpts === 'boolean'
+        ? { shouldPrint: shouldPrintOrOpts, sendWhatsAppPdf: false }
+        : shouldPrintOrOpts || {};
+
     const res = await api.saveOrder(order);
     setOrders(res.orders);
     if (Array.isArray(res.clients)) setClients(res.clients);
@@ -265,12 +277,32 @@ export default function App() {
       setSelectedOrderForDetail(res.order);
     }
 
-    if (shouldPrint) {
+    if (opts.shouldPrint) {
       setDocModal({
         isOpen: true,
         type: 'remision_entrada',
         order: res.order
       });
+    }
+
+    if (opts.sendWhatsAppPdf && whatsappSession.status === 'connected') {
+      try {
+        const totals = calculateOrderTotals(res.order);
+        const fields = buildInitialPngRemisionFields(res.order, totals.total, totals.balanceDue);
+        const pdf = await generatePngRemisionPdf(fields);
+        URL.revokeObjectURL(pdf.blobUrl);
+        await handleSendWhatsAppDirect({
+          toPhone: res.order.clientPhone,
+          clientName: res.order.clientName,
+          message: generateWhatsAppMessage('remision_entrada', res.order, undefined, settings),
+          category: 'seguimiento',
+          referenceNumber: res.order.orderNumber,
+          pdfBase64: pdf.base64,
+          pdfFileName: pdf.filename,
+        });
+      } catch {
+        // toast already displays WhatsApp dispatch error without discarding saved order
+      }
     }
   };
 
@@ -291,11 +323,33 @@ export default function App() {
     }
   };
 
-  const handleSaveQuote = async (quote: Quote) => {
+  const handleSaveQuote = async (
+    quote: Quote,
+    opts?: { sendWhatsAppPdf?: boolean }
+  ) => {
     const res = await api.saveQuote(quote);
     setQuotes(res.quotes);
     if (Array.isArray(res.clients)) setClients(res.clients);
     setNotifications(res.notifications);
+
+    if (opts?.sendWhatsAppPdf && whatsappSession.status === 'connected') {
+      try {
+        const quoteFields = buildInitialPngQuoteFields({ quote: res.quote, settings });
+        const pdf = await generatePngQuotePdf(quoteFields);
+        URL.revokeObjectURL(pdf.blobUrl);
+        await handleSendWhatsAppDirect({
+          toPhone: res.quote.clientPhone,
+          clientName: res.quote.clientName,
+          message: generateWhatsAppMessage('cotizacion', undefined, res.quote, settings),
+          category: 'cotizacion',
+          referenceNumber: res.quote.quoteNumber,
+          pdfBase64: pdf.base64,
+          pdfFileName: pdf.filename,
+        });
+      } catch {
+        // toast already displays WhatsApp dispatch error without discarding saved quote
+      }
+    }
   };
 
   const handleDeleteQuote = async (quoteId: string) => {
@@ -692,6 +746,7 @@ export default function App() {
         {currentTab === 'invoices' && (
           <InvoicesView
             invoices={invoices}
+            orders={orders}
             settings={settings}
             onPrintInvoice={(inv) => {
               setDocModal({
@@ -731,6 +786,13 @@ export default function App() {
           <ClientTrackerView
             orders={orders}
             settings={settings}
+            onOpenRemision={(ord) => {
+              setDocModal({
+                isOpen: true,
+                type: 'remision_entrada',
+                order: ord,
+              });
+            }}
           />
         )}
 
@@ -753,6 +815,7 @@ export default function App() {
           clients={clients}
           orders={orders}
           settings={settings}
+          whatsappConnected={isWhatsAppConnected}
           onSave={handleSaveOrder}
           onClose={() => {
             setShowOrderModal(false);
@@ -770,11 +833,11 @@ export default function App() {
           settings={settings}
           onUpdateOrder={handleUpdateOrder}
           onDeleteOrder={handleDeleteOrder}
-          onOpenDocument={(type) => {
+          onOpenDocument={(type, overrideOrder) => {
             setDocModal({
               isOpen: true,
               type,
-              order: selectedOrderForDetail
+              order: overrideOrder || selectedOrderForDetail
             });
           }}
           onEditOrder={(ord) => {
@@ -792,6 +855,7 @@ export default function App() {
         <DocumentPrintModal
           type={docModal.type}
           order={docModal.order}
+          orders={orders}
           quote={docModal.quote}
           invoice={docModal.invoice}
           settings={settings}
@@ -799,6 +863,12 @@ export default function App() {
             await handleUpdateOrder(updated);
             setDocModal((prev) => ({ ...prev, order: updated }));
           }}
+          onUpdateQuote={async (updatedQuote) => {
+            await handleSaveQuote(updatedQuote);
+            setDocModal((prev) => ({ ...prev, quote: updatedQuote }));
+          }}
+          whatsappConnected={isWhatsAppConnected}
+          onSendWhatsApp={handleSendWhatsApp}
           onClose={() => setDocModal(prev => ({ ...prev, isOpen: false }))}
         />
       )}

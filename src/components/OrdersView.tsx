@@ -27,6 +27,9 @@ import {
 import { RepairOrder, OrderStatus, Priority, WorkshopSettings } from '../types/workshop';
 import { calculateOrderTotals, formatCurrency, openWhatsApp, generateWhatsAppMessage, STATUS_LABELS } from '../utils/whatsapp';
 import type { SendWhatsAppPayload } from './WhatsAppSessionView';
+import { buildInitialPngRemisionFields } from './EditablePngRemisionSheet';
+import { buildInitialPngPaymentNoteFields } from './EditablePngPaymentNoteSheet';
+import { generatePngRemisionPdf, generatePngPaymentNotePdf } from '../utils/pdfExport';
 
 interface OrdersViewProps {
   orders: RepairOrder[];
@@ -62,16 +65,38 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [sentOrderId, setSentOrderId] = useState<string | null>(null);
 
   const handleQuickWhatsApp = async (ord: RepairOrder) => {
-    const msg = generateWhatsAppMessage('actualizacion_estado', ord, undefined, settings);
+    const isPaidOrDelivered = ord.status === 'entregado';
+    const msgType = isPaidOrDelivered
+      ? 'entrega_recibo'
+      : ord.status === 'recibido'
+      ? 'remision_entrada'
+      : 'actualizacion_estado';
+    const msg = generateWhatsAppMessage(msgType, ord, undefined, settings);
     if (whatsappConnected && onSendWhatsApp) {
       setSendingOrderId(ord.id);
       try {
+        const totals = calculateOrderTotals(ord);
+        const pdf = isPaidOrDelivered
+          ? await generatePngPaymentNotePdf(
+              buildInitialPngPaymentNoteFields({
+                order: ord,
+                totalAmount: totals.total,
+                balanceDueAmount: 0,
+                settings,
+              })
+            )
+          : await generatePngRemisionPdf(
+              buildInitialPngRemisionFields(ord, totals.total, totals.balanceDue)
+            );
+        URL.revokeObjectURL(pdf.blobUrl);
         await onSendWhatsApp({
           toPhone: ord.clientPhone,
           clientName: ord.clientName,
           message: msg,
           category: 'seguimiento',
-          referenceNumber: ord.orderNumber
+          referenceNumber: ord.orderNumber,
+          pdfBase64: pdf.base64,
+          pdfFileName: pdf.filename,
         });
         setSentOrderId(ord.id);
         setTimeout(() => setSentOrderId((curr) => (curr === ord.id ? null : curr)), 3000);

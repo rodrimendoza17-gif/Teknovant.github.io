@@ -16,6 +16,8 @@ import {
 import { Quote, QuoteItem, WorkshopSettings, ClientProfile } from '../types/workshop';
 import { formatCurrency, openWhatsApp, generateWhatsAppMessage } from '../utils/whatsapp';
 import type { SendWhatsAppPayload } from './WhatsAppSessionView';
+import { buildInitialPngQuoteFields, inferQuoteSource } from './EditablePngQuoteSheet';
+import { generatePngQuotePdf } from '../utils/pdfExport';
 import { api } from '../utils/api';
 import {
   AIMarketQuotePanel,
@@ -27,7 +29,7 @@ interface QuotesViewProps {
   quotes: Quote[];
   clients?: ClientProfile[];
   settings: WorkshopSettings;
-  onSaveQuote: (quote: Quote) => void;
+  onSaveQuote: (quote: Quote, opts?: { sendWhatsAppPdf?: boolean }) => void;
   onDeleteQuote: (quoteId: string) => void;
   onConvertQuoteToOrder: (quote: Quote) => void;
   onPrintQuote: (quote: Quote) => void;
@@ -69,6 +71,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
   const [laborCost, setLaborCost] = useState<number>(30);
   const [discount, setDiscount] = useState<number>(0);
   const [notes, setNotes] = useState('');
+  const [quoteSource, setQuoteSource] = useState<'servicio' | 'ia' | 'manual'>('servicio');
+  const [estimatedTime, setEstimatedTime] = useState('');
+  const [sendWhatsAppOnSave, setSendWhatsAppOnSave] = useState<boolean>(whatsappConnected);
 
   // Items in quote
   const [items, setItems] = useState<QuoteItem[]>([
@@ -101,6 +106,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     setItems(payload.items);
     setLaborCost(payload.laborCost);
     setNotes(payload.notes);
+    setQuoteSource(payload.quoteSource || 'ia');
+    setEstimatedTime(payload.estimatedTime || '');
+    setSendWhatsAppOnSave(whatsappConnected);
     setModalAIResult(null);
     setModalAIError(null);
     setFormError(null);
@@ -168,6 +176,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     }
 
     setLaborCost(Math.round(tier.laborPrice || 0));
+    setQuoteSource('ia');
+    if (modalAIResult.estimatedTime) {
+      setEstimatedTime(modalAIResult.estimatedTime);
+    }
     if (modalAIResult.technicalWarnings?.length > 0) {
       setNotes(modalAIResult.technicalWarnings.join(' | '));
     }
@@ -221,10 +233,12 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
       taxPercent: settings.taxRate || 0,
       total,
       status: 'pendiente',
-      notes: notes.trim() || undefined
+      notes: notes.trim() || undefined,
+      quoteSource,
+      estimatedTime: estimatedTime.trim() || undefined,
     };
 
-    onSaveQuote(newQuote);
+    onSaveQuote(newQuote, { sendWhatsAppPdf: whatsappConnected && sendWhatsAppOnSave });
     setShowNewModal(false);
 
     // Reset form
@@ -234,6 +248,8 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
     setDeviceDescription('');
     setIssueDescription('');
     setNotes('');
+    setQuoteSource('servicio');
+    setEstimatedTime('');
     setModalAIResult(null);
     setModalAIError(null);
     setItems([{ id: '1', description: 'Diagnóstico y servicio', unitPrice: 30, quantity: 1 }]);
@@ -272,6 +288,9 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
             onClick={() => {
               setModalAIResult(null);
               setModalAIError(null);
+              setQuoteSource('servicio');
+              setEstimatedTime('');
+              setSendWhatsAppOnSave(whatsappConnected);
               setShowNewModal(true);
             }}
             className="flex items-center justify-center gap-2 bg-gradient-to-r from-cyan-400 to-blue-600 hover:from-cyan-300 hover:to-blue-500 text-white font-mono font-bold px-4 py-2.5 rounded-xl text-xs shadow-[0_0_15px_rgba(0,242,254,0.3)] transition cursor-pointer"
@@ -301,10 +320,21 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
               className="bg-white dark:bg-zinc-850 rounded-2xl border border-zinc-200 dark:border-zinc-800 p-5 shadow-xs space-y-4 flex flex-col justify-between"
             >
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
-                    {q.quoteNumber}
-                  </span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">
+                      {q.quoteNumber}
+                    </span>
+                    <span
+                      className={`text-[9px] font-mono font-bold uppercase px-1.5 py-0.5 rounded border ${
+                        inferQuoteSource(q) === 'ia'
+                          ? 'bg-indigo-950/60 text-indigo-300 border-indigo-500/40'
+                          : 'bg-cyan-950/60 text-cyan-300 border-cyan-500/40'
+                      }`}
+                    >
+                      {inferQuoteSource(q) === 'ia' ? 'Cotización IA' : 'Servicio'}
+                    </span>
+                  </div>
                   <span
                     className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
                       q.status === 'aprobada'
@@ -364,12 +394,17 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                       if (whatsappConnected && onSendWhatsApp) {
                         setSendingQuoteId(q.id);
                         try {
+                          const quoteFields = buildInitialPngQuoteFields({ quote: q, settings });
+                          const pdf = await generatePngQuotePdf(quoteFields);
+                          URL.revokeObjectURL(pdf.blobUrl);
                           await onSendWhatsApp({
                             toPhone: q.clientPhone,
                             clientName: q.clientName,
                             message: msg,
                             category: 'cotizacion',
-                            referenceNumber: q.quoteNumber
+                            referenceNumber: q.quoteNumber,
+                            pdfBase64: pdf.base64,
+                            pdfFileName: pdf.filename,
                           });
                           setSentQuoteId(q.id);
                           setTimeout(() => setSentQuoteId((curr) => (curr === q.id ? null : curr)), 3000);
@@ -383,7 +418,7 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                       }
                     }}
                     className="flex items-center gap-1 text-emerald-600 hover:text-emerald-700 text-xs font-semibold px-2 py-1.5 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition disabled:opacity-60 cursor-pointer"
-                    title={whatsappConnected ? 'Enviar directo desde tu sesión de WhatsApp' : 'Abrir en WhatsApp Web'}
+                    title={whatsappConnected ? 'Enviar Cotización Oficial PDF directo por WhatsApp' : 'Abrir en WhatsApp Web'}
                   >
                     {sendingQuoteId === q.id ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -398,10 +433,10 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   <button
                     onClick={() => onPrintQuote(q)}
                     className="flex items-center gap-1 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 text-xs font-semibold px-2 py-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 transition"
-                    title="Descargar PDF Cotización"
+                    title="Vista previa, editar y descargar Formato Oficial PDF"
                   >
                     <Printer className="w-3.5 h-3.5" />
-                    PDF
+                    PDF Oficial
                   </button>
 
                   {confirmDeleteId === q.id ? (
@@ -698,6 +733,37 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                 </div>
               </div>
 
+              {/* Quote type, estimated time & notes */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                    Tipo de Cotización en Formato Oficial
+                  </label>
+                  <select
+                    value={quoteSource}
+                    onChange={(e) => setQuoteSource(e.target.value as 'servicio' | 'ia' | 'manual')}
+                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-zinc-900 dark:text-white outline-none"
+                  >
+                    <option value="servicio">Cotización de Servicio Técnico</option>
+                    <option value="ia">Cotización IA de Mercado</option>
+                    <option value="manual">Cotización Formal de Taller</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1">
+                    Tiempo Estimado de Entrega / Ejecución
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ej: Mismo día (2-3 hrs) / 24 horas"
+                    value={estimatedTime}
+                    onChange={(e) => setEstimatedTime(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-800 px-3 py-2 text-zinc-900 dark:text-white outline-none"
+                  />
+                </div>
+              </div>
+
               {/* Notes */}
               <div>
                 <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1">
@@ -745,6 +811,20 @@ export const QuotesView: React.FC<QuotesViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {whatsappConnected && (
+                <label className="flex items-center gap-2 p-3 rounded-xl bg-emerald-950/35 border border-emerald-500/35 text-emerald-200 text-xs font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendWhatsAppOnSave}
+                    onChange={(e) => setSendWhatsAppOnSave(e.target.checked)}
+                    className="rounded accent-emerald-500"
+                  />
+                  <span>
+                    Enviar automáticamente la <strong>Cotización Oficial PNG en PDF</strong> al WhatsApp del cliente al guardar
+                  </span>
+                </label>
+              )}
 
               <div className="flex justify-end gap-2 pt-4 border-t border-zinc-200 dark:border-zinc-800">
                 <button

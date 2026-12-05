@@ -10,22 +10,47 @@ import {
   AlertCircle,
   Wrench,
   Layers,
-  ArrowRight
+  ArrowRight,
+  Download,
+  FileText,
+  Loader2
 } from 'lucide-react';
 import { RepairOrder, WorkshopSettings, OrderStatus } from '../types/workshop';
 import { calculateOrderTotals, formatCurrency, openWhatsApp, STATUS_LABELS } from '../utils/whatsapp';
+import { buildInitialPngRemisionFields } from './EditablePngRemisionSheet';
+import { generatePngRemisionPdf, triggerBlobDownload } from '../utils/pdfExport';
 
 interface ClientTrackerViewProps {
   orders: RepairOrder[];
   settings: WorkshopSettings;
+  onOpenRemision?: (order: RepairOrder) => void;
 }
 
-export const ClientTrackerView: React.FC<ClientTrackerViewProps> = ({ orders, settings }) => {
+export const ClientTrackerView: React.FC<ClientTrackerViewProps> = ({ orders, settings, onOpenRemision }) => {
   const currency = settings.currency || '$';
   const [orderQuery, setOrderQuery] = useState('');
   const [phoneQuery, setPhoneQuery] = useState('');
   const [searchedOrder, setSearchedOrder] = useState<RepairOrder | null>(orders[0] || null);
   const [hasSearched, setHasSearched] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfNotice, setPdfNotice] = useState<string | null>(null);
+
+  const handleDownloadRemisionPdf = async () => {
+    if (!searchedOrder || !totals) return;
+    setDownloadingPdf(true);
+    setPdfNotice(null);
+    try {
+      const fields = buildInitialPngRemisionFields(searchedOrder, totals.total, totals.balanceDue);
+      const pdf = await generatePngRemisionPdf(fields);
+      triggerBlobDownload(pdf.blob, pdf.filename);
+      URL.revokeObjectURL(pdf.blobUrl);
+      setPdfNotice(`PDF guardado: ${pdf.filename}`);
+    } catch {
+      setPdfNotice('No se pudo generar el PDF de la remisión.');
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -240,22 +265,53 @@ export const ClientTrackerView: React.FC<ClientTrackerViewProps> = ({ orders, se
             </div>
           </div>
 
-          {/* Workshop Contact button */}
+          {/* Workshop Contact & Remision PDF Actions */}
           <div className="pt-4 border-t border-zinc-100 dark:border-zinc-800 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <span className="text-xs text-zinc-500">
-              ¿Deseas autorizar un repuesto o consultar detalles con el técnico?
-            </span>
+            <div className="space-y-1 text-center sm:text-left">
+              <span className="text-xs text-zinc-500 block">
+                ¿Deseas guardar tu comprobante en PDF o consultar detalles con el técnico?
+              </span>
+              {pdfNotice && (
+                <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 block">
+                  {pdfNotice}
+                </span>
+              )}
+            </div>
 
-            <button
-              onClick={() => {
-                const text = `Hola ${settings.name}, soy ${searchedOrder.clientName}. Deseo consultar sobre mi orden ${searchedOrder.orderNumber} (${searchedOrder.brand} ${searchedOrder.model}).`;
-                openWhatsApp(settings.whatsapp || settings.phone, text);
-              }}
-              className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition"
-            >
-              <MessageSquare className="w-4 h-4" />
-              Contactar al Taller por WhatsApp
-            </button>
+            <div className="flex flex-wrap items-center justify-center sm:justify-end gap-2">
+              {onOpenRemision && (
+                <button
+                  type="button"
+                  onClick={() => onOpenRemision(searchedOrder)}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
+                >
+                  <FileText className="w-4 h-4" />
+                  Vista Previa / Remisión
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={downloadingPdf}
+                onClick={handleDownloadRemisionPdf}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
+              >
+                {downloadingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+                Descargar PDF
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const text = `Hola ${settings.name}, soy ${searchedOrder.clientName}. Deseo consultar sobre mi orden ${searchedOrder.orderNumber} (${searchedOrder.brand} ${searchedOrder.model}).`;
+                  openWhatsApp(settings.whatsapp || settings.phone, text);
+                }}
+                className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer"
+              >
+                <MessageSquare className="w-4 h-4" />
+                Contactar al Taller por WhatsApp
+              </button>
+            </div>
           </div>
 
         </div>

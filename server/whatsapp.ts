@@ -83,6 +83,7 @@ const waLogStream = {
         msg?: string;
         err?: { message?: string };
         error?: { message?: string };
+        reasonNode?: { tag?: string; attrs?: Record<string, string> };
       };
       const msg = String(parsed.msg || '');
       if (
@@ -90,6 +91,14 @@ const waLogStream = {
         msg.includes('Failed to decrypt message with any known session') ||
         msg.includes('Closing stale open session')
       ) {
+        return;
+      }
+      if (msg === 'stream errored out') {
+        const tag = parsed.reasonNode?.tag || '';
+        const code = parsed.reasonNode?.attrs?.code || '';
+        recordRecentWaError(code ? `stream error (${code}${tag ? `:${tag}` : ''})` : 'stream reset');
+        // Baileys immediately follows CB:stream:error with connection.update -> close,
+        // where 515/transient restarts and fatal codes are handled cleanly.
         return;
       }
       if ((parsed.level || 0) >= 40) {
@@ -527,11 +536,15 @@ async function openBaileysSocket(options: {
       logger: waLogger,
       browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false,
+      shouldSyncHistoryMessage: ({ syncType }) =>
+        syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP ||
+        syncType === proto.HistorySync.HistorySyncType.PUSH_NAME ||
+        syncType === proto.HistorySync.HistorySyncType.NON_BLOCKING_DATA,
       markOnlineOnConnect: true,
       generateHighQualityLinkPreview: false,
       enableAutoSessionRecreation: true,
       enableRecentMessageCache: true,
+      keepAliveIntervalMs: 25_000,
       defaultQueryTimeoutMs: 60_000,
       connectTimeoutMs: 45_000,
       retryRequestDelayMs: 300,
@@ -790,6 +803,15 @@ async function openBaileysSocket(options: {
             connectedName: null,
             lastError: 'La sesión de WhatsApp fue cerrada o desvinculada desde el teléfono.',
           });
+        } else if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
+          teardownSocket();
+          updateState({
+            status: 'disconnected',
+            qrDataUrl: null,
+            pairingCode: null,
+            lastError:
+              'La sesión de WhatsApp fue reemplazada por otra conexión activa. Pulsa Generar QR o Reconectar si deseas usarla aquí.',
+          });
         } else if (
           statusCode === DisconnectReason.restartRequired ||
           statusCode === 515 ||
@@ -800,9 +822,10 @@ async function openBaileysSocket(options: {
             status: 'connecting',
             lastError: null,
           });
+          const delayMs = statusCode === DisconnectReason.restartRequired || statusCode === 515 ? 1200 : 2500;
           reconnectTimer = setTimeout(() => {
             openBaileysSocket({}).catch(() => {});
-          }, 1500);
+          }, delayMs);
         } else {
           teardownSocket();
           updateState({
@@ -1010,7 +1033,8 @@ async function resolveDeliverableTarget(
 async function sendViaBaileys(
   cleanDigits: string,
   messageText: string,
-  logBase: WhatsAppDispatchLog
+  logBase: WhatsAppDispatchLog,
+  pdfAttachment?: { buffer: Buffer; fileName: string }
 ): Promise<{ externalMessageId?: string; deliveryStatus: 'server_ack' | 'delivered' | 'read' }> {
   if (sessionState.status !== 'connected' || !activeSocket) {
     throw new Error(
@@ -1036,14 +1060,23 @@ async function sendViaBaileys(
     // continue and allow retry with force=true if needed
   }
 
+  const contentPayload = pdfAttachment
+    ? {
+        document: pdfAttachment.buffer,
+        mimetype: 'application/pdf',
+        fileName: pdfAttachment.fileName,
+        caption: messageText,
+      }
+    : { text: messageText };
+
   let sent;
   try {
-    sent = await sock.sendMessage(targetJid, { text: messageText });
+    sent = await sock.sendMessage(targetJid, contentPayload);
   } catch {
     const targetUser = targetJid.split('@')[0]?.split(':')[0];
     if (targetUser) userDevicesCache.del(targetUser);
     await sock.assertSessions(sessionTargets, true).catch(() => {});
-    sent = await sock.sendMessage(targetJid, { text: messageText });
+    sent = await sock.sendMessage(targetJid, contentPayload);
   }
 
   const msgId = sent?.key?.id;
@@ -1064,7 +1097,7 @@ async function sendViaBaileys(
       const targetUser = targetJid.split('@')[0]?.split(':')[0];
       if (targetUser) userDevicesCache.del(targetUser);
       await sock.assertSessions(sessionTargets, true).catch(() => {});
-      const retrySent = await sock.sendMessage(targetJid, { text: messageText });
+      const retrySent = await sock.sendMessage(targetJid, contentPayload);
       const retryId = retrySent?.key?.id;
       if (retryId && retrySent?.message) {
         logBase.externalMessageId = retryId;
@@ -1108,6 +1141,8 @@ export async function sendWhatsAppDirectMessage(params: {
   category: 'cotizacion' | 'factura' | 'seguimiento' | 'manual';
   referenceNumber?: string;
   workshopWhatsapp?: string;
+  pdfBase64?: string;
+  pdfFileName?: string;
 }): Promise<WhatsAppDispatchLog> {
   const cleanDigits = formatDestinationDigits(params.toPhone, params.workshopWhatsapp);
   if (!cleanDigits || cleanDigits.length < 10) {
@@ -1128,6 +1163,28 @@ export async function sendWhatsAppDirectMessage(params: {
     );
   }
 
+  let pdfAttachment: { buffer: Buffer; fileName: string } | undefined;
+  if (params.pdfBase64) {
+    const buffer = Buffer.from(params.pdfBase64, 'base64');
+    if (buffer.length === 0) {
+      throw new Error('El archivo PDF adjunto está vacío.');
+    }
+    if (buffer.length > 4 * 1024 * 1024) {
+      throw new Error('El archivo PDF adjunto supera el límite de 4 MB.');
+    }
+    if (buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      throw new Error('El archivo adjunto no corresponde a un PDF válido.');
+    }
+    const safeName = (params.pdfFileName || 'Documento-Teknovant.pdf')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/_{2,}/g, '_');
+    pdfAttachment = {
+      buffer,
+      fileName: safeName.toLowerCase().endsWith('.pdf') ? safeName : `${safeName}.pdf`,
+    };
+  }
+
+  const previewPrefix = pdfAttachment ? `📎 [PDF] ` : '';
   const logBase: WhatsAppDispatchLog = {
     id: `wa-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     direction: 'outbound',
@@ -1135,15 +1192,15 @@ export async function sendWhatsAppDirectMessage(params: {
     clientName: params.clientName || 'Cliente',
     category: params.category,
     referenceNumber: params.referenceNumber,
-    messagePreview: trimmedMessage.slice(0, 140),
-    fullMessage: trimmedMessage,
+    messagePreview: `${previewPrefix}${trimmedMessage}`.slice(0, 140),
+    fullMessage: pdfAttachment ? `${previewPrefix}${trimmedMessage}` : trimmedMessage,
     status: 'sent',
     deliveryStatus: 'server_ack',
     sentAt: new Date().toISOString(),
   };
 
   try {
-    const result = await sendViaBaileys(cleanDigits, trimmedMessage, logBase);
+    const result = await sendViaBaileys(cleanDigits, trimmedMessage, logBase, pdfAttachment);
     logBase.externalMessageId = result.externalMessageId;
     logBase.deliveryStatus = result.deliveryStatus;
 

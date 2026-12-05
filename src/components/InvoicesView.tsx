@@ -13,12 +13,15 @@ import {
   Loader2,
   Check
 } from 'lucide-react';
-import { Invoice, WorkshopSettings } from '../types/workshop';
-import { formatCurrency, generateInvoiceWhatsAppMessage, openWhatsApp } from '../utils/whatsapp';
+import { Invoice, RepairOrder, WorkshopSettings } from '../types/workshop';
+import { calculateOrderTotals, formatCurrency, generateInvoiceWhatsAppMessage, openWhatsApp } from '../utils/whatsapp';
 import type { SendWhatsAppPayload } from './WhatsAppSessionView';
+import { buildInitialPngPaymentNoteFields } from './EditablePngPaymentNoteSheet';
+import { generatePngPaymentNotePdf } from '../utils/pdfExport';
 
 interface InvoicesViewProps {
   invoices: Invoice[];
+  orders?: RepairOrder[];
   settings: WorkshopSettings;
   onPrintInvoice: (invoice: Invoice) => void;
   onDeleteInvoice: (invoiceId: string) => void;
@@ -38,6 +41,7 @@ interface ClientGroup {
 
 export const InvoicesView: React.FC<InvoicesViewProps> = ({
   invoices,
+  orders = [],
   settings,
   onPrintInvoice,
   onDeleteInvoice,
@@ -58,12 +62,29 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     if (whatsappConnected && onSendWhatsApp) {
       setSendingInvId(inv.id);
       try {
+        const linkedOrder = orders.find(
+          (o) =>
+            (inv.orderId && o.id === inv.orderId) ||
+            (inv.orderNumber && o.orderNumber === inv.orderNumber)
+        );
+        const orderTotals = linkedOrder ? calculateOrderTotals(linkedOrder) : null;
+        const fields = buildInitialPngPaymentNoteFields({
+          order: linkedOrder,
+          invoice: inv,
+          totalAmount: inv.total ?? orderTotals?.total,
+          balanceDueAmount: inv.paymentStatus === 'pagada' ? 0 : orderTotals?.balanceDue,
+          settings,
+        });
+        const pdf = await generatePngPaymentNotePdf(fields);
+        URL.revokeObjectURL(pdf.blobUrl);
         await onSendWhatsApp({
           toPhone: inv.clientPhone,
           clientName: inv.clientName,
           message: msg,
           category: 'factura',
           referenceNumber: inv.invoiceNumber,
+          pdfBase64: pdf.base64,
+          pdfFileName: pdf.filename,
         });
         setSentInvId(inv.id);
         setTimeout(() => setSentInvId((curr) => (curr === inv.id ? null : curr)), 3000);

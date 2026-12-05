@@ -125,6 +125,8 @@ export interface Quote {
   status: 'pendiente' | 'aprobada' | 'rechazada' | 'convertida';
   convertedOrderId?: string;
   notes?: string;
+  quoteSource?: 'servicio' | 'ia' | 'manual';
+  estimatedTime?: string;
 }
 
 export interface Invoice {

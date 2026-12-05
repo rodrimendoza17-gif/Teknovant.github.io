@@ -213,6 +213,8 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
       items,
       laborCost: 0,
       notes: `Duración estimada: ${srv.estimatedDuration}. Garantía técnica de ${srv.warrantyDays} días.`,
+      quoteSource: 'servicio',
+      estimatedTime: srv.estimatedDuration,
     });
   };
 
@@ -249,6 +251,8 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
           : [{ id: `qi-${Date.now()}`, description: aiResult.serviceTitle, unitPrice: 0, quantity: 1 }],
       laborCost: Math.round(tier.laborPrice || 0),
       notes: aiResult.technicalWarnings?.join(' | ') || tier.description,
+      quoteSource: 'ia',
+      estimatedTime: aiResult.estimatedTime,
     });
   };
 

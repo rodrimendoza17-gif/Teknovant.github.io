@@ -340,6 +340,8 @@ export const api = {
     message: string;
     category: 'cotizacion' | 'factura' | 'seguimiento' | 'manual';
     referenceNumber?: string;
+    pdfBase64?: string;
+    pdfFileName?: string;
   }) =>
     apiRequest<{ ok: boolean; log: WhatsAppDispatchLog; logs: WhatsAppDispatchLog[] }>('/api/whatsapp/send', {
       method: 'POST',

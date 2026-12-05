@@ -1807,6 +1807,14 @@ app.post('/api/whatsapp/send', requireAdmin, async (req, res) => {
     typeof req.body?.referenceNumber === 'string' && req.body.referenceNumber.trim()
       ? req.body.referenceNumber.trim()
       : undefined;
+  const pdfBase64 =
+    typeof req.body?.pdfBase64 === 'string' && req.body.pdfBase64.trim()
+      ? req.body.pdfBase64.trim()
+      : undefined;
+  const pdfFileName =
+    typeof req.body?.pdfFileName === 'string' && req.body.pdfFileName.trim()
+      ? req.body.pdfFileName.trim().slice(0, 120)
+      : undefined;
 
   if (!toPhone || !message) {
     res.status(400).json({ error: 'El teléfono del cliente y el mensaje son obligatorios.' });
@@ -1822,6 +1830,8 @@ app.post('/api/whatsapp/send', requireAdmin, async (req, res) => {
       category,
       referenceNumber,
       workshopWhatsapp: db.settings.whatsapp,
+      pdfBase64,
+      pdfFileName,
     });
     res.json({ ok: true, log, logs: getWhatsAppStatus().logs });
   } catch (err: unknown) {

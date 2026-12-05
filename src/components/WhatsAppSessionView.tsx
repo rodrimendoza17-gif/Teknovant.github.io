@@ -26,6 +26,9 @@ import {
   ArrowUpRight,
   ArrowDownLeft,
   RotateCcw,
+  Paperclip,
+  FileText,
+  X,
 } from 'lucide-react';
 import type {
   Invoice,
@@ -37,12 +40,22 @@ import type {
 } from '../types/workshop';
 import {
   buildWhatsAppLink,
+  calculateOrderTotals,
   formatCurrency,
   generateInvoiceWhatsAppMessage,
   generateWhatsAppMessage,
   STATUS_LABELS,
   type WhatsAppMessageType,
 } from '../utils/whatsapp';
+import { buildInitialPngRemisionFields } from './EditablePngRemisionSheet';
+import { buildInitialPngPaymentNoteFields } from './EditablePngPaymentNoteSheet';
+import { buildInitialPngQuoteFields } from './EditablePngQuoteSheet';
+import {
+  generatePngRemisionPdf,
+  generatePngPaymentNotePdf,
+  generatePngQuotePdf,
+  readPdfFileAsAttachment,
+} from '../utils/pdfExport';
 
 export interface SendWhatsAppPayload {
   toPhone: string;
@@ -50,6 +63,8 @@ export interface SendWhatsAppPayload {
   message: string;
   category: 'cotizacion' | 'factura' | 'seguimiento' | 'manual';
   referenceNumber?: string;
+  pdfBase64?: string;
+  pdfFileName?: string;
 }
 
 interface WhatsAppSessionViewProps {
@@ -123,6 +138,9 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
 
   const [sending, setSending] = useState(false);
   const [sendFeedback, setSendFeedback] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
+  const [autoAttachPdf, setAutoAttachPdf] = useState(true);
+  const [customPdf, setCustomPdf] = useState<{ base64: string; fileName: string; sizeBytes: number } | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   // History registry filters & state
   const [historySearch, setHistorySearch] = useState('');
@@ -156,6 +174,7 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
 
   useEffect(() => {
     setSendFeedback(null);
+    setPdfError(null);
     if (dispatchTab === 'cotizaciones') {
       const q = quotes.find((item) => item.id === selectedQuoteId);
       if (q) {
@@ -299,6 +318,26 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
     }
   };
 
+  const handlePickCustomPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setPdfError(null);
+    try {
+      const loaded = await readPdfFileAsAttachment(file);
+      setCustomPdf(loaded);
+    } catch (err: unknown) {
+      setPdfError(err instanceof Error ? err.message : 'No se pudo cargar el archivo PDF.');
+    }
+  };
+
+  const hasAutoPdfSource =
+    (dispatchTab === 'cotizaciones' && quotes.some((item) => item.id === selectedQuoteId)) ||
+    (dispatchTab === 'facturas' && invoices.some((item) => item.id === selectedInvoiceId)) ||
+    (dispatchTab === 'seguimientos' && orders.some((item) => item.id === selectedOrderId));
+
+  const willAttachAnyPdf = Boolean(customPdf || (hasAutoPdfSource && autoAttachPdf));
+
   const handleDispatch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!destPhone.trim() || !draftMessage.trim()) {
@@ -315,24 +354,88 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
 
     setSending(true);
     setSendFeedback(null);
+    setPdfError(null);
     try {
+      let pdfBase64: string | undefined = customPdf?.base64;
+      let pdfFileName: string | undefined = customPdf?.fileName;
+
+      if (!pdfBase64 && autoAttachPdf) {
+        if (dispatchTab === 'cotizaciones') {
+          const q = quotes.find((item) => item.id === selectedQuoteId);
+          if (q) {
+            const quoteFields = buildInitialPngQuoteFields({ quote: q, settings });
+            const pdf = await generatePngQuotePdf(quoteFields);
+            pdfBase64 = pdf.base64;
+            pdfFileName = pdf.filename;
+            URL.revokeObjectURL(pdf.blobUrl);
+          }
+        } else if (dispatchTab === 'facturas') {
+          const inv = invoices.find((item) => item.id === selectedInvoiceId);
+          if (inv) {
+            const linkedOrder = orders.find(
+              (o) =>
+                (inv.orderId && o.id === inv.orderId) ||
+                (inv.orderNumber && o.orderNumber === inv.orderNumber)
+            );
+            const totals = linkedOrder ? calculateOrderTotals(linkedOrder) : null;
+            const fields = buildInitialPngPaymentNoteFields({
+              order: linkedOrder,
+              invoice: inv,
+              totalAmount: inv.total ?? totals?.total,
+              balanceDueAmount: inv.paymentStatus === 'pagada' ? 0 : totals?.balanceDue,
+              settings,
+            });
+            const pdf = await generatePngPaymentNotePdf(fields);
+            pdfBase64 = pdf.base64;
+            pdfFileName = pdf.filename;
+            URL.revokeObjectURL(pdf.blobUrl);
+          }
+        } else if (dispatchTab === 'seguimientos') {
+          const ord = orders.find((item) => item.id === selectedOrderId);
+          if (ord) {
+            const totals = calculateOrderTotals(ord);
+            if (orderMsgType === 'entrega_recibo') {
+              const paymentFields = buildInitialPngPaymentNoteFields({
+                order: ord,
+                totalAmount: totals.total,
+                balanceDueAmount: ord.status === 'entregado' ? 0 : totals.balanceDue,
+                settings,
+              });
+              const pdf = await generatePngPaymentNotePdf(paymentFields);
+              pdfBase64 = pdf.base64;
+              pdfFileName = pdf.filename;
+              URL.revokeObjectURL(pdf.blobUrl);
+            } else {
+              const fields = buildInitialPngRemisionFields(ord, totals.total, totals.balanceDue);
+              const pdf = await generatePngRemisionPdf(fields);
+              pdfBase64 = pdf.base64;
+              pdfFileName = pdf.filename;
+              URL.revokeObjectURL(pdf.blobUrl);
+            }
+          }
+        }
+      }
+
       const log = await onSendDirect({
         toPhone: destPhone.trim(),
         clientName: destName.trim() || 'Cliente',
         message: draftMessage.trim(),
         category: categoryMap[dispatchTab],
         referenceNumber: refNumber,
+        pdfBase64,
+        pdfFileName,
       });
 
+      const pdfNote = pdfFileName ? ` con PDF (${pdfFileName})` : '';
       if (log.deliveryStatus === 'delivered' || log.deliveryStatus === 'read') {
         setSendFeedback({
           type: 'success',
-          text: `Entregado al destinatario (✓✓) para ${destName || log.toPhone}.`,
+          text: `Entregado al destinatario (✓✓)${pdfNote} para ${destName || log.toPhone}.`,
         });
       } else {
         setSendFeedback({
           type: 'warning',
-          text: `Aceptado por el servidor (✓) para ${destName || log.toPhone}. Si en el historial sigue en "En servidor ✓", pulsa "Reparar Cifrado Signal".`,
+          text: `Aceptado por el servidor (✓)${pdfNote} para ${destName || log.toPhone}. Si en el historial sigue en "En servidor ✓", pulsa "Reparar Cifrado Signal".`,
         });
       }
     } catch (err: unknown) {
@@ -973,6 +1076,79 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
                   />
                 </div>
 
+                {/* PDF Attachment Box directly in panel */}
+                <div className="rounded-2xl border border-cyan-500/25 bg-[#060d1e] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      Adjuntar Archivo PDF (Envío directo desde este panel)
+                    </span>
+
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition cursor-pointer shadow-xs">
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>{customPdf ? 'Cambiar PDF de mi PC' : 'Subir PDF de mi PC'}</span>
+                      <input
+                        type="file"
+                        accept="application/pdf,.pdf"
+                        onChange={handlePickCustomPdf}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+
+                  {hasAutoPdfSource && !customPdf && (
+                    <label className="flex items-center gap-2 text-xs text-emerald-200 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoAttachPdf}
+                        onChange={(e) => setAutoAttachPdf(e.target.checked)}
+                        className="rounded accent-emerald-500"
+                      />
+                      <span>
+                        Adjuntar automáticamente PDF oficial (
+                        {dispatchTab === 'cotizaciones'
+                          ? 'Cotización Oficial PNG'
+                          : dispatchTab === 'facturas'
+                          ? 'Nota de Pago Oficial PNG'
+                          : orderMsgType === 'entrega_recibo'
+                          ? 'Nota de Pago Oficial PNG'
+                          : 'Remisión Oficial PNG'}
+                        )
+                      </span>
+                    </label>
+                  )}
+
+                  {customPdf && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-xs text-emerald-200">
+                      <span className="flex items-center gap-2 truncate">
+                        <FileText className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <strong className="text-white truncate">{customPdf.fileName}</strong>
+                        <span className="text-[11px] text-emerald-300 shrink-0">
+                          ({Math.max(1, Math.round(customPdf.sizeBytes / 1024))} KB)
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCustomPdf(null)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-200 text-[11px] font-semibold cursor-pointer shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                        Quitar
+                      </button>
+                    </div>
+                  )}
+
+                  {!hasAutoPdfSource && !customPdf && (
+                    <p className="text-[11px] text-zinc-400">
+                      Opcional: selecciona cualquier PDF guardado en tu PC (hasta 4 MB) para enviarlo junto con el mensaje sin usar WhatsApp Web.
+                    </p>
+                  )}
+
+                  {pdfError && (
+                    <p className="text-[11px] text-rose-300 font-semibold">{pdfError}</p>
+                  )}
+                </div>
+
                 {sendFeedback && (
                   <div
                     className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
@@ -997,44 +1173,48 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
                 )}
 
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 pt-2">
-                  {destPhone && draftMessage ? (
-                    <a
-                      href={buildWhatsAppLink(destPhone, draftMessage)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold transition"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Abrir en WhatsApp Web (100% seguro)</span>
-                    </a>
-                  ) : (
-                    <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                      <Clock className="w-3.5 h-3.5 text-cyan-400" />
-                      <span>
-                        {isConnected
-                          ? `Sesión activa: ${session.connectedPhone || 'WhatsApp vinculado'}.`
-                          : 'Vincula tu WhatsApp por QR o número en el panel izquierdo.'}
-                      </span>
-                    </div>
-                  )}
+                  <div className="text-[11px] text-zinc-300 flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <span>
+                      {isConnected
+                        ? `Envío directo activo (${session.connectedPhone || 'WhatsApp vinculado'})${willAttachAnyPdf ? ' • Incluye PDF adjunto' : ''}.`
+                        : 'Vincula tu WhatsApp en el panel izquierdo para enviar mensajes y PDFs directo desde aquí.'}
+                    </span>
+                  </div>
 
-                  <button
-                    type="submit"
-                    disabled={sending || !isConnected}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-600 hover:from-emerald-400 hover:to-cyan-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg transition cursor-pointer"
-                  >
-                    {sending ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Enviando...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Send className="w-4 h-4" />
-                        <span>Enviar por WhatsApp Ahora</span>
-                      </>
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    {!isConnected && !willAttachAnyPdf && destPhone && draftMessage && (
+                      <a
+                        href={buildWhatsAppLink(destPhone, draftMessage)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 text-xs font-bold transition"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Solo texto en WhatsApp Web</span>
+                      </a>
                     )}
-                  </button>
+
+                    <button
+                      type="submit"
+                      disabled={sending || !isConnected}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-600 hover:from-emerald-400 hover:to-cyan-500 disabled:opacity-50 text-white font-bold text-xs shadow-lg transition cursor-pointer"
+                    >
+                      {sending ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>{willAttachAnyPdf ? 'Enviando Mensaje + PDF...' : 'Enviando...'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4" />
+                          <span>
+                            {willAttachAnyPdf ? 'Enviar Mensaje + PDF por Panel' : 'Enviar por WhatsApp Ahora'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
               </form>
             </div>

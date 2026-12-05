@@ -88,6 +88,8 @@ export interface AppliedAIQuotePayload {
   items: QuoteItem[];
   laborCost: number;
   notes: string;
+  quoteSource?: 'servicio' | 'ia' | 'manual';
+  estimatedTime?: string;
 }
 
 interface AIMarketQuotePanelProps {
@@ -335,7 +337,9 @@ export const AIMarketQuotePanel: React.FC<AIMarketQuotePanelProps> = ({
       issueDescription: `${result.serviceTitle}${query.trim() ? ` (${query.trim()})` : ''} - Opción ${tier.label}`,
       items: items.length > 0 ? items : [{ id: `qi-${Date.now()}`, description: result.serviceTitle, unitPrice: 0, quantity: 1 }],
       laborCost: Math.round(tier.laborPrice || 0),
-      notes: warningsText
+      notes: warningsText,
+      quoteSource: 'ia',
+      estimatedTime: result.estimatedTime,
     });
   };
 

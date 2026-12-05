@@ -112,11 +112,13 @@ export function buildInitialPngRemisionFields(
     .filter(Boolean)
     .join(' · ');
 
-  const serviceSummary =
+  const rawService =
     order.technicalDiagnostic?.trim() ||
     (order.parts.length > 0
       ? order.parts.map((p) => p.name).join(', ')
-      : order.reportedFault);
+      : order.reportedFault || 'Revisión y servicio técnico');
+  const serviceSummary =
+    rawService.length > 42 ? `${rawService.slice(0, 39).trim()}...` : rawService;
 
   return {
     folio: order.orderNumber || '',

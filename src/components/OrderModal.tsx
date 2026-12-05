@@ -33,7 +33,11 @@ interface OrderModalProps {
   clients?: ClientProfile[];
   orders?: RepairOrder[];
   settings: WorkshopSettings;
-  onSave: (order: RepairOrder, shouldPrint?: boolean) => void;
+  whatsappConnected?: boolean;
+  onSave: (
+    order: RepairOrder,
+    shouldPrintOrOpts?: boolean | { shouldPrint?: boolean; sendWhatsAppPdf?: boolean }
+  ) => void;
   onClose: () => void;
   existingCount: number;
 }
@@ -59,12 +63,16 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   clients = [],
   orders = [],
   settings,
+  whatsappConnected = false,
   onSave,
   onClose,
   existingCount
 }) => {
   const isEditing = !!orderToEdit;
   const currency = settings.currency || '$';
+  const [sendWhatsAppPdfOnSave, setSendWhatsAppPdfOnSave] = useState<boolean>(
+    !isEditing && whatsappConnected
+  );
 
   // Wizard tab step state: 1 (Cliente), 2 (Equipo), 3 (Diagnostico), 4 (Costos & Firma)
   const [activeStep, setActiveStep] = useState<number>(1);
@@ -296,7 +304,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       invoiceNumber: orderToEdit?.invoiceNumber
     };
 
-    onSave(orderData, shouldPrint);
+    onSave(orderData, {
+      shouldPrint,
+      sendWhatsAppPdf: whatsappConnected && sendWhatsAppPdfOnSave,
+    });
   };
 
   const steps = [
@@ -956,61 +967,84 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           )}
 
           {/* Stepper Footer Navigation */}
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-5 border-t border-cyan-500/20">
-            <div className="flex items-center gap-2">
-              {activeStep > 1 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveStep(activeStep - 1)}
-                  className="px-4 py-2.5 rounded-xl bg-[#070b16] hover:bg-[#0c1630] text-zinc-300 border border-cyan-500/20 font-bold flex items-center gap-1.5"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                  Anterior
-                </button>
-              )}
+          <div className="space-y-3 pt-4 border-t border-cyan-500/20">
+            <label
+              className={`flex items-center gap-2 text-xs px-3 py-2 rounded-xl border ${
+                whatsappConnected
+                  ? 'bg-emerald-950/35 border-emerald-500/35 text-emerald-200 cursor-pointer'
+                  : 'bg-[#070b16] border-zinc-800 text-zinc-400 cursor-not-allowed'
+              }`}
+            >
+              <input
+                type="checkbox"
+                checked={whatsappConnected && sendWhatsAppPdfOnSave}
+                disabled={!whatsappConnected}
+                onChange={(e) => setSendWhatsAppPdfOnSave(e.target.checked)}
+                className="rounded accent-emerald-500"
+              />
+              <span>
+                {whatsappConnected
+                  ? 'Al guardar, enviar automáticamente el Formato Oficial PNG convertido a PDF por WhatsApp al cliente'
+                  : 'Vincula tu WhatsApp para enviar automáticamente la Remisión Oficial PNG en PDF al recibir el equipo'}
+              </span>
+            </label>
 
-              {activeStep < 4 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveStep(activeStep + 1)}
-                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-bold flex items-center gap-1.5 shadow-[0_0_15px_rgba(0,242,254,0.3)]"
-                >
-                  Siguiente
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-
-            <div className="flex flex-col items-end gap-2 w-full sm:w-auto">
-              {formError && (
-                <div className="text-[11px] text-rose-300 bg-rose-950/70 border border-rose-500/40 px-3 py-1.5 rounded-lg">
-                  {formError}
-                </div>
-              )}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2.5 text-zinc-400 hover:text-white"
-                >
-                  Cancelar
-                </button>
+                {activeStep > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveStep(activeStep - 1)}
+                    className="px-4 py-2.5 rounded-xl bg-[#070b16] hover:bg-[#0c1630] text-zinc-300 border border-cyan-500/20 font-bold flex items-center gap-1.5"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    Anterior
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={(e) => handleSubmit(e, true)}
-                  className="px-4 py-2.5 bg-[#0b142c] hover:bg-[#12224d] text-cyan-300 border border-cyan-500/30 rounded-xl font-bold flex items-center gap-1.5"
-                >
-                  <Printer className="w-4 h-4" />
-                  Guardar e Imprimir
-                </button>
+                {activeStep < 4 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveStep(activeStep + 1)}
+                    className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-bold flex items-center gap-1.5 shadow-[0_0_15px_rgba(0,242,254,0.3)]"
+                  >
+                    Siguiente
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
 
-                <button
-                  type="submit"
-                  className="px-6 py-2.5 bg-gradient-to-r from-cyan-400 via-blue-500 to-indigo-600 hover:from-cyan-300 hover:to-indigo-500 text-white font-extrabold rounded-xl shadow-[0_0_20px_rgba(0,242,254,0.4)] border border-cyan-300/40"
-                >
-                  {isEditing ? 'Actualizar Orden' : 'Emitir Remisión'}
-                </button>
+              <div className="flex flex-col items-end gap-2 w-full sm:w-auto">
+                {formError && (
+                  <div className="text-[11px] text-rose-300 bg-rose-950/70 border border-rose-500/40 px-3 py-1.5 rounded-lg">
+                    {formError}
+                  </div>
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-4 py-2.5 text-zinc-400 hover:text-white"
+                  >
+                    Cancelar
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={(e) => handleSubmit(e, true)}
+                    className="px-4 py-2.5 bg-[#0b142c] hover:bg-[#12224d] text-cyan-300 border border-cyan-500/30 rounded-xl font-bold flex items-center gap-1.5"
+                  >
+                    <Printer className="w-4 h-4" />
+                    Guardar e Imprimir
+                  </button>
+
+                  <button
+                    type="submit"
+                    className="px-6 py-2.5 bg-gradient-to-r from-cyan-400 via-blue-500 to-indigo-600 hover:from-cyan-300 hover:to-indigo-500 text-white font-extrabold rounded-xl shadow-[0_0_20px_rgba(0,242,254,0.4)] border border-cyan-300/40"
+                  >
+                    {isEditing ? 'Actualizar Orden' : 'Emitir Remisión'}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
