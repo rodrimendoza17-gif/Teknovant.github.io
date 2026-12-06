@@ -1,15 +1,11 @@
 import React, { useState } from 'react';
 import {
   ShieldCheck,
-  User,
   Lock,
-  Phone,
-  FileText,
   ArrowRight,
   Cpu,
   AlertTriangle,
   Loader2,
-  Sparkles,
   Wrench,
   Eye,
   EyeOff,
@@ -23,13 +19,9 @@ interface LoginViewProps {
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({ authStatus, onAuthenticated }) => {
-  const [mode, setMode] = useState<'admin' | 'client'>('admin');
   const [adminPassword, setAdminPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-
-  const [clientContact, setClientContact] = useState('');
-  const [clientFolio, setClientFolio] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -62,26 +54,6 @@ export const LoginView: React.FC<LoginViewProps> = ({ authStatus, onAuthenticate
       onAuthenticated(user);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'No se pudo iniciar sesión.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleClientSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    if (!clientContact.trim() || !clientFolio.trim()) {
-      setError('Ingresa tu teléfono o correo y tu número de folio (ej. REC-2026-001).');
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const user = await api.loginClient(clientContact.trim(), clientFolio.trim());
-      onAuthenticated(user);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'No se pudo validar tu acceso de cliente.');
     } finally {
       setLoading(false);
     }
@@ -120,41 +92,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ authStatus, onAuthenticate
           </div>
         </div>
 
-        {/* Auth Card */}
+        {/* Admin Auth Card */}
         <div className="hud-panel rounded-3xl p-6 space-y-5 border border-cyan-500/30">
-          {/* Mode Switcher Tabs */}
-          <div className="grid grid-cols-2 gap-1.5 bg-[#070b16] p-1.5 rounded-2xl border border-cyan-500/20">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('admin');
-                setError(null);
-              }}
-              className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-mono font-bold transition cursor-pointer ${
-                mode === 'admin'
-                  ? 'bg-gradient-to-r from-cyan-500/25 to-blue-600/25 text-cyan-300 border border-cyan-400/50 shadow-[0_0_15px_rgba(0,242,254,0.18)]'
-                  : 'text-zinc-400 hover:text-white border border-transparent'
-              }`}
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>Administrador</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setMode('client');
-                setError(null);
-              }}
-              className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl text-xs font-mono font-bold transition cursor-pointer ${
-                mode === 'client'
-                  ? 'bg-gradient-to-r from-emerald-500/25 to-teal-600/25 text-emerald-300 border border-emerald-400/50 shadow-[0_0_15px_rgba(16,185,129,0.18)]'
-                  : 'text-zinc-400 hover:text-white border border-transparent'
-              }`}
-            >
-              <User className="w-4 h-4" />
-              <span>Portal Clientes</span>
-            </button>
+          <div className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-2xl bg-gradient-to-r from-cyan-500/20 to-blue-600/20 text-cyan-300 border border-cyan-400/40 text-xs font-mono font-bold shadow-[0_0_15px_rgba(0,242,254,0.15)]">
+            <ShieldCheck className="w-4 h-4" />
+            <span>Panel de Administración</span>
           </div>
 
           {error && (
@@ -164,156 +106,85 @@ export const LoginView: React.FC<LoginViewProps> = ({ authStatus, onAuthenticate
             </div>
           )}
 
-          {/* Admin Login / Initial Setup Form */}
-          {mode === 'admin' ? (
-            <form onSubmit={handleAdminSubmit} className="space-y-4">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
-                    <Wrench className="w-4 h-4 text-cyan-400" />
-                    {requiresFirstTimeSetup
-                      ? 'Configurar Clave de Administrador'
-                      : 'Acceso de Taller & Gerencia'}
-                  </h2>
+          <form onSubmit={handleAdminSubmit} className="space-y-4">
+            <div className="space-y-1">
+              <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
+                <Wrench className="w-4 h-4 text-cyan-400" />
+                {requiresFirstTimeSetup
+                  ? 'Configurar Clave de Administrador'
+                  : 'Acceso de Taller & Gerencia'}
+              </h2>
+              <p className="text-[11px] text-zinc-400">
+                {requiresFirstTimeSetup
+                  ? 'Define la contraseña maestra para proteger remisiones, facturas, POS, servicios y cotizador IA.'
+                  : 'Ingresa tu contraseña para administrar reparaciones, punto de venta, facturas, WhatsApp y ajustes.'}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-mono text-zinc-400 uppercase mb-1">
+                  {requiresFirstTimeSetup ? 'Nueva Contraseña Admin *' : 'Contraseña de Administrador *'}
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-cyan-400 absolute left-3.5 top-3" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    placeholder="Mínimo 6 caracteres"
+                    autoFocus
+                    className="w-full pl-10 pr-10 py-2.5 text-xs font-mono rounded-xl border border-cyan-500/25 bg-[#070b16] text-white outline-none focus:ring-2 focus:ring-cyan-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword(!showPassword)}
+                    className="absolute right-3 top-2.5 text-zinc-400 hover:text-cyan-300"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
                 </div>
-                <p className="text-[11px] text-zinc-400">
-                  {requiresFirstTimeSetup
-                    ? 'Define la contraseña maestra para proteger remisiones, facturas, POS, servicios y cotizador IA.'
-                    : 'Ingresa tu contraseña para administrar reparaciones, punto de venta, facturas y ajustes.'}
-                </p>
               </div>
 
-              <div className="space-y-3">
+              {requiresFirstTimeSetup && (
                 <div>
                   <label className="block text-[11px] font-mono text-zinc-400 uppercase mb-1">
-                    {requiresFirstTimeSetup ? 'Nueva Contraseña Admin *' : 'Contraseña de Administrador *'}
+                    Confirmar Contraseña *
                   </label>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-cyan-400 absolute left-3.5 top-3" />
                     <input
                       type={showPassword ? 'text' : 'password'}
-                      value={adminPassword}
-                      onChange={(e) => setAdminPassword(e.target.value)}
-                      placeholder="Mínimo 6 caracteres"
-                      autoFocus
-                      className="w-full pl-10 pr-10 py-2.5 text-xs font-mono rounded-xl border border-cyan-500/25 bg-[#070b16] text-white outline-none focus:ring-2 focus:ring-cyan-400"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-2.5 text-zinc-400 hover:text-cyan-300"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {requiresFirstTimeSetup && (
-                  <div>
-                    <label className="block text-[11px] font-mono text-zinc-400 uppercase mb-1">
-                      Confirmar Contraseña *
-                    </label>
-                    <div className="relative">
-                      <Lock className="w-4 h-4 text-cyan-400 absolute left-3.5 top-3" />
-                      <input
-                        type={showPassword ? 'text' : 'password'}
-                        value={adminConfirmPassword}
-                        onChange={(e) => setAdminConfirmPassword(e.target.value)}
-                        placeholder="Repite la contraseña"
-                        className="w-full pl-10 pr-4 py-2.5 text-xs font-mono rounded-xl border border-cyan-500/25 bg-[#070b16] text-white outline-none focus:ring-2 focus:ring-cyan-400"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full py-3 bg-gradient-to-r from-cyan-400 via-blue-500 to-indigo-600 hover:from-cyan-300 hover:to-indigo-500 text-white font-mono font-black text-xs rounded-xl shadow-[0_0_20px_rgba(0,242,254,0.3)] transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                {loading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Verificando...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>
-                      {requiresFirstTimeSetup ? 'ACTIVAR CUENTA ADMIN' : 'ENTRAR AL LABORATORIO'}
-                    </span>
-                    <ArrowRight className="w-4 h-4" />
-                  </>
-                )}
-              </button>
-            </form>
-          ) : (
-            /* Client Login Form */
-            <form onSubmit={handleClientSubmit} className="space-y-4">
-              <div className="space-y-1">
-                <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-emerald-400" />
-                  Consulta de Equipos, Cotizaciones y Facturas
-                </h2>
-                <p className="text-[11px] text-zinc-400">
-                  Accede en tiempo real al estatus de tu reparación, cotizaciones vigentes y descarga tus facturas PDF.
-                </p>
-              </div>
-
-              <div className="space-y-3">
-                <div>
-                  <label className="block text-[11px] font-mono text-zinc-400 uppercase mb-1">
-                    Teléfono o Correo Registrado *
-                  </label>
-                  <div className="relative">
-                    <Phone className="w-4 h-4 text-emerald-400 absolute left-3.5 top-3" />
-                    <input
-                      type="text"
-                      value={clientContact}
-                      onChange={(e) => setClientContact(e.target.value)}
-                      placeholder="Ej: 3158891234 o correo@ejemplo.com"
-                      autoFocus
-                      className="w-full pl-10 pr-4 py-2.5 text-xs font-mono rounded-xl border border-emerald-500/25 bg-[#070b16] text-white outline-none focus:ring-2 focus:ring-emerald-400"
+                      value={adminConfirmPassword}
+                      onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                      placeholder="Repite la contraseña"
+                      className="w-full pl-10 pr-4 py-2.5 text-xs font-mono rounded-xl border border-cyan-500/25 bg-[#070b16] text-white outline-none focus:ring-2 focus:ring-cyan-400"
                     />
                   </div>
                 </div>
+              )}
+            </div>
 
-                <div>
-                  <label className="block text-[11px] font-mono text-zinc-400 uppercase mb-1">
-                    Número de Folio (Orden, Cotización o Factura) *
-                  </label>
-                  <div className="relative">
-                    <FileText className="w-4 h-4 text-emerald-400 absolute left-3.5 top-3" />
-                    <input
-                      type="text"
-                      value={clientFolio}
-                      onChange={(e) => setClientFolio(e.target.value)}
-                      placeholder="Ej: REC-2026-001, COT-2026-001 o FAC-2026-001"
-                      className="w-full pl-10 pr-4 py-2.5 text-xs font-mono uppercase rounded-xl border border-emerald-500/25 bg-[#070b16] text-white outline-none focus:ring-2 focus:ring-emerald-400"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="submit"
-                disabled={loading}
-                className="w-full py-3 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-400 hover:to-teal-500 text-white font-mono font-black text-xs rounded-xl shadow-[0_0_20px_rgba(16,185,129,0.3)] transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-              >
-                {loading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Buscando tus folios...</span>
-                  </>
-                ) : (
-                  <>
-                    <span>VER MI SEGUIMIENTO & FACTURAS</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </>
-                )}
-              </button>
-            </form>
-          )}
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full py-3 bg-gradient-to-r from-cyan-400 via-blue-500 to-indigo-600 hover:from-cyan-300 hover:to-indigo-500 text-white font-mono font-black text-xs rounded-xl shadow-[0_0_20px_rgba(0,242,254,0.3)] transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+            >
+              {loading ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Verificando...</span>
+                </>
+              ) : (
+                <>
+                  <span>
+                    {requiresFirstTimeSetup ? 'ACTIVAR CUENTA ADMIN' : 'ENTRAR AL LABORATORIO'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" />
+                </>
+              )}
+            </button>
+          </form>
         </div>
 
         {/* Footer */}

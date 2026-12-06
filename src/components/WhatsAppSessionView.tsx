@@ -78,6 +78,7 @@ interface WhatsAppSessionViewProps {
   onConnectPairing: (phone: string) => Promise<void>;
   onLogout: () => Promise<void>;
   onRepairSessions: () => Promise<void>;
+  onRepairConnection: (fullReset?: boolean) => Promise<void>;
   onDeleteHistoryItem: (logId: string) => Promise<void>;
   onClearHistory: () => Promise<void>;
   onRefreshStatus: () => Promise<void>;
@@ -103,6 +104,7 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
   onConnectPairing,
   onLogout,
   onRepairSessions,
+  onRepairConnection,
   onDeleteHistoryItem,
   onClearHistory,
   onRefreshStatus,
@@ -121,6 +123,7 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
   );
   const [sessionActionLoading, setSessionActionLoading] = useState(false);
   const [repairLoading, setRepairLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [sessionActionError, setSessionActionError] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
 
@@ -304,13 +307,48 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
     }
   };
 
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    setSessionActionError(null);
+    try {
+      await onRefreshStatus();
+      setSessionNotice('Estado de WhatsApp y panel sincronizados correctamente.');
+    } catch (err: unknown) {
+      setSessionActionError(
+        err instanceof Error ? err.message : 'No se pudo actualizar el estado del panel.'
+      );
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleRepairConnection = async (fullReset = false) => {
+    setRepairLoading(true);
+    setSessionActionError(null);
+    setSessionNotice(null);
+    try {
+      await onRepairConnection(fullReset);
+      setSessionNotice(
+        fullReset
+          ? 'Conexión reiniciada desde cero. Escanea el nuevo código QR o vincula tu número.'
+          : 'Conexión de WhatsApp y enlace del panel reparados correctamente.'
+      );
+    } catch (err: unknown) {
+      setSessionActionError(
+        err instanceof Error ? err.message : 'No se pudo reparar la conexión de WhatsApp.'
+      );
+    } finally {
+      setRepairLoading(false);
+    }
+  };
+
   const handleRepair = async () => {
     setRepairLoading(true);
     setSessionActionError(null);
     setSessionNotice(null);
     try {
       await onRepairSessions();
-      setSessionNotice('Llaves Signal y dispositivos limpiados. Vuelve a enviar el mensaje para negociar cifrado nuevo.');
+      setSessionNotice('Conexión y cifrado Signal reparados. Ya puedes enviar mensajes normalmente.');
     } catch (err: unknown) {
       setSessionActionError(err instanceof Error ? err.message : 'No se pudo reparar el cifrado Signal.');
     } finally {
@@ -594,11 +632,27 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
 
           <button
             type="button"
-            onClick={() => onRefreshStatus()}
-            className="p-2.5 rounded-xl bg-[#070b16] hover:bg-white/5 border border-cyan-500/30 text-cyan-300 transition cursor-pointer"
-            title="Actualizar estado de WhatsApp"
+            onClick={() => handleRepairConnection(false)}
+            disabled={repairLoading || sessionActionLoading}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-950/80 hover:bg-amber-900/80 border border-amber-500/45 text-amber-200 text-xs font-bold transition disabled:opacity-60 cursor-pointer"
+            title="Reinicia el socket de WhatsApp, limpia sesiones dañadas y resincroniza el panel"
           >
-            <RefreshCw className="w-4 h-4" />
+            {repairLoading ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RotateCcw className="w-3.5 h-3.5" />
+            )}
+            <span>Reparar Conexión</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleRefresh}
+            disabled={refreshing}
+            className="p-2.5 rounded-xl bg-[#070b16] hover:bg-white/5 border border-cyan-500/30 text-cyan-300 transition disabled:opacity-60 cursor-pointer"
+            title="Actualizar estado de WhatsApp y panel"
+          >
+            <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
@@ -669,7 +723,7 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
                     ) : (
                       <KeyRound className="w-3.5 h-3.5" />
                     )}
-                    <span>Reparar Cifrado Signal</span>
+                    <span>Reparar Conexión / Signal</span>
                   </button>
 
                   <button
@@ -815,6 +869,33 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
                     </button>
                   </form>
                 )}
+
+                <div className="pt-2 border-t border-cyan-500/15 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRepairConnection(false)}
+                    disabled={repairLoading || sessionActionLoading}
+                    className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-amber-950/70 hover:bg-amber-900/80 text-amber-200 border border-amber-500/40 text-[11px] font-bold transition disabled:opacity-60 cursor-pointer"
+                  >
+                    {repairLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Reparar Conexión</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleRepairConnection(true)}
+                    disabled={repairLoading || sessionActionLoading}
+                    className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[#070b16] hover:bg-white/5 text-zinc-300 border border-zinc-700 text-[11px] font-bold transition disabled:opacity-60 cursor-pointer"
+                    title="Borra credenciales atascadas y genera un QR totalmente nuevo"
+                  >
+                    <QrCode className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Reiniciar desde Cero</span>
+                  </button>
+                </div>
               </div>
             )}
           </div>

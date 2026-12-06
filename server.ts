@@ -55,12 +55,9 @@ import {
   saveDB,
   hashPassword,
   verifyPasswordHash,
-  verifyClientAccess,
-  getClientScopedData,
   addNotification,
   computeOrderTotal,
   getStatusDisplayLabel,
-  isClientRecordMatch,
   resetServerDB,
   upsertClientProfile,
   seedClientsFromRecords,
@@ -70,6 +67,7 @@ import {
   startWhatsAppQRSession,
   startWhatsAppPairingSession,
   logoutWhatsAppSession,
+  repairWhatsAppConnection,
   repairWhatsAppSignalSessions,
   sendWhatsAppDirectMessage,
   removeWhatsAppHistoryEntry,
@@ -160,6 +158,7 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
 interface SocketClientMeta {
   ws: WebSocket;
   user: AuthUser;
+  isAlive: boolean;
 }
 
 const wsClients = new Set<SocketClientMeta>();
@@ -174,11 +173,6 @@ function broadcastNotification(notification: StatusNotification) {
   for (const client of wsClients) {
     if (client.user.role === 'admin') {
       sendWsPayload(client.ws, { type: 'notification', notification });
-    } else if (
-      client.user.role === 'client' &&
-      isClientRecordMatch(notification.clientPhone, undefined, client.user.phone, client.user.email)
-    ) {
-      sendWsPayload(client.ws, { type: 'notification', notification });
     }
   }
 }
@@ -192,7 +186,7 @@ function broadcastWhatsAppStatus(whatsapp: WhatsAppSessionState) {
   }
 }
 
-function broadcastStateRefresh(affectedPhone?: string, affectedEmail?: string) {
+function broadcastStateRefresh(_affectedPhone?: string, _affectedEmail?: string) {
   const db = loadDB();
   for (const client of wsClients) {
     if (client.user.role === 'admin') {
@@ -210,16 +204,6 @@ function broadcastStateRefresh(affectedPhone?: string, affectedEmail?: string) {
           notifications: db.notifications,
         },
       });
-    } else if (client.user.role === 'client') {
-      if (
-        (!affectedPhone && !affectedEmail) ||
-        isClientRecordMatch(affectedPhone, affectedEmail, client.user.phone, client.user.email)
-      ) {
-        sendWsPayload(client.ws, {
-          type: 'client:sync',
-          data: getClientScopedData(db, client.user.phone, client.user.email),
-        });
-      }
     }
   }
 }
@@ -829,36 +813,6 @@ app.post('/api/auth/admin/login', (req, res) => {
   res.json({ token, user });
 });
 
-app.post('/api/auth/client/login', (req, res) => {
-  const db = loadDB();
-  const contact = typeof req.body?.contact === 'string' ? req.body.contact : '';
-  const folio = typeof req.body?.folio === 'string' ? req.body.folio : '';
-
-  if (!contact.trim() || !folio.trim()) {
-    res.status(400).json({
-      error: 'Ingresa tu teléfono o correo electrónico y un folio válido (ej: REC-2026-001, COT-... o FAC-...).',
-    });
-    return;
-  }
-
-  const check = verifyClientAccess(db, contact, folio);
-  if (!check.matched) {
-    res.status(401).json({
-      error: 'No encontramos coincidencias entre ese contacto y el folio indicado. Verifica tus datos o contacta al taller.',
-    });
-    return;
-  }
-
-  const user: AuthUser = {
-    role: 'client',
-    displayName: check.displayName,
-    phone: check.phone,
-    email: check.email,
-  };
-  const token = createSession(user);
-  res.json({ token, user });
-});
-
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ user: req.session!.user });
 });
@@ -1463,38 +1417,6 @@ app.post('/api/backup/reset', requireAdmin, (_req, res) => {
 });
 
 // -------------------------------------------------------------------
-// SCOPED CLIENT PORTAL ENDPOINTS
-// -------------------------------------------------------------------
-app.get('/api/client/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = loadDB();
-  const user = req.session!.user;
-  if (user.role === 'admin') {
-    res.json({
-      settings: db.settings,
-      orders: db.orders,
-      quotes: db.quotes,
-      invoices: db.invoices,
-      notifications: db.notifications,
-    });
-    return;
-  }
-  res.json(getClientScopedData(db, user.phone, user.email));
-});
-
-app.post('/api/client/notifications/read', requireAuth, (req: AuthenticatedRequest, res) => {
-  const db = loadDB();
-  const user = req.session!.user;
-  db.notifications = db.notifications.map((n) => {
-    if (isClientRecordMatch(n.clientPhone, undefined, user.phone, user.email)) {
-      return { ...n, readByClient: true };
-    }
-    return n;
-  });
-  saveDB(db);
-  res.json(getClientScopedData(db, user.phone, user.email));
-});
-
-// -------------------------------------------------------------------
 // AI MARKET QUOTER (UNIVERSAL MULTI-PROVIDER)
 // -------------------------------------------------------------------
 app.get('/api/ai/providers', requireAdmin, (_req, res) => {
@@ -1776,6 +1698,17 @@ app.post('/api/whatsapp/repair-sessions', requireAdmin, async (_req, res) => {
   }
 });
 
+app.post('/api/whatsapp/repair-connection', requireAdmin, async (req, res) => {
+  const fullReset = Boolean(req.body?.fullReset);
+  try {
+    await repairWhatsAppConnection({ fullReset });
+    res.json(getWhatsAppStatus());
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : 'No se pudo reparar la conexión de WhatsApp.';
+    res.status(500).json({ error: msg });
+  }
+});
+
 app.delete('/api/whatsapp/history/:id', requireAdmin, (req, res) => {
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   if (!id) {
@@ -1875,14 +1808,38 @@ async function startServer() {
       const token = parsedUrl.searchParams.get('token');
       const session = getSessionFromToken(token);
 
-      if (!session) {
+      if (!session || session.user.role !== 'admin') {
         ws.close(4001, 'Unauthorized');
         return;
       }
 
-      const meta: SocketClientMeta = { ws, user: session.user };
+      const meta: SocketClientMeta = { ws, user: session.user, isAlive: true };
       wsClients.add(meta);
       sendWsPayload(ws, { type: 'connected', user: session.user });
+
+      // Push current WhatsApp status & logs immediately on panel WS connect/reconnect
+      const waStatus = getWhatsAppStatus();
+      sendWsPayload(ws, {
+        type: 'whatsapp:status',
+        whatsapp: waStatus.session,
+        whatsappLogs: waStatus.logs,
+      });
+
+      ws.on('pong', () => {
+        meta.isAlive = true;
+      });
+
+      ws.on('message', (raw) => {
+        meta.isAlive = true;
+        try {
+          const msg = JSON.parse(String(raw)) as { type?: string };
+          if (msg?.type === 'ping') {
+            sendWsPayload(ws, { type: 'pong' });
+          }
+        } catch {
+          // ignore non-JSON frames
+        }
+      });
 
       ws.on('close', () => {
         wsClients.delete(meta);
@@ -1896,12 +1853,29 @@ async function startServer() {
     }
   });
 
+  const wsHeartbeatTimer = setInterval(() => {
+    for (const client of wsClients) {
+      if (!client.isAlive) {
+        wsClients.delete(client);
+        client.ws.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      try {
+        client.ws.ping();
+      } catch {
+        wsClients.delete(client);
+      }
+    }
+  }, 25_000);
+
   const listenHost = process.env.HOST || '0.0.0.0';
   httpServer.listen(PORT, listenHost, () => {
     console.log(`Teknovant Labs full-stack server (HTTP + WS) running on http://${listenHost}:${PORT}`);
   });
 
   const shutdown = () => {
+    clearInterval(wsHeartbeatTimer);
     wss.close();
     httpServer.close(() => {
       process.exit(0);

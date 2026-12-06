@@ -313,11 +313,11 @@ export interface StatusNotification {
   status?: OrderStatus;
   createdAt: string;
   readByAdmin: boolean;
-  readByClient: boolean;
+  readByClient?: boolean;
 }
 
 export interface AuthUser {
-  role: 'admin' | 'client';
+  role: 'admin';
   displayName: string;
   phone?: string;
   email?: string;

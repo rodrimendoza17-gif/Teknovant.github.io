@@ -70,14 +70,6 @@ export interface AdminBootstrapPayload {
   notifications: StatusNotification[];
 }
 
-export interface ClientDashboardPayload {
-  settings: WorkshopSettings;
-  orders: RepairOrder[];
-  quotes: Quote[];
-  invoices: Invoice[];
-  notifications: StatusNotification[];
-}
-
 export type AIProviderId =
   | 'gemini'
   | 'claude'
@@ -116,15 +108,6 @@ export const api = {
     const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/admin/login', {
       method: 'POST',
       body: JSON.stringify({ password }),
-    });
-    setAuthToken(res.token);
-    return res.user;
-  },
-
-  loginClient: async (contact: string, folio: string) => {
-    const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/client/login', {
-      method: 'POST',
-      body: JSON.stringify({ contact, folio }),
     });
     setAuthToken(res.token);
     return res.user;
@@ -266,14 +249,6 @@ export const api = {
       method: 'POST',
     }),
 
-  // Client Data
-  getClientDashboard: () => apiRequest<ClientDashboardPayload>('/api/client/dashboard'),
-
-  markClientNotificationsRead: () =>
-    apiRequest<ClientDashboardPayload>('/api/client/notifications/read', {
-      method: 'POST',
-    }),
-
   // AI Market Quote (Universal Multi-Provider)
   getAIProviders: () => apiRequest<AIProvidersStatus>('/api/ai/providers'),
 
@@ -323,6 +298,12 @@ export const api = {
       method: 'POST',
     }),
 
+  repairWhatsAppConnection: (fullReset = false) =>
+    apiRequest<{ session: WhatsAppSessionState; logs: WhatsAppDispatchLog[] }>('/api/whatsapp/repair-connection', {
+      method: 'POST',
+      body: JSON.stringify({ fullReset }),
+    }),
+
   deleteWhatsAppHistoryItem: (logId: string) =>
     apiRequest<{ session: WhatsAppSessionState; logs: WhatsAppDispatchLog[] }>(
       `/api/whatsapp/history/${encodeURIComponent(logId)}`,
@@ -350,11 +331,17 @@ export const api = {
 };
 
 export interface WSMessage {
-  type: 'connected' | 'notification' | 'admin:sync' | 'client:sync' | 'whatsapp:status';
+  type: 'connected' | 'pong' | 'notification' | 'admin:sync' | 'whatsapp:status';
   notification?: StatusNotification;
-  data?: AdminBootstrapPayload | ClientDashboardPayload;
+  data?: AdminBootstrapPayload;
   whatsapp?: WhatsAppSessionState;
   whatsappLogs?: WhatsAppDispatchLog[];
+}
+
+let activeReconnectTrigger: (() => void) | null = null;
+
+export function forceReconnectRealtimeWS(): void {
+  activeReconnectTrigger?.();
 }
 
 export function connectRealtimeWS(
@@ -363,34 +350,128 @@ export function connectRealtimeWS(
   let closed = false;
   let ws: WebSocket | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let lastActivityAt = Date.now();
+
+  const clearTimers = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
 
   const connect = () => {
     if (closed || !inMemoryToken) return;
+    clearTimers();
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      try {
+        ws.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(inMemoryToken)}`;
-    ws = new WebSocket(url);
+    const currentWs = new WebSocket(url);
+    ws = currentWs;
+    lastActivityAt = Date.now();
 
-    ws.onmessage = (event) => {
+    currentWs.onopen = () => {
+      if (closed || ws !== currentWs) return;
+      lastActivityAt = Date.now();
+      heartbeatTimer = setInterval(() => {
+        if (closed || ws !== currentWs) return;
+        if (Date.now() - lastActivityAt > 45_000) {
+          try {
+            currentWs.close();
+          } catch {
+            // trigger onclose reconnect
+          }
+          return;
+        }
+        if (currentWs.readyState === WebSocket.OPEN) {
+          try {
+            currentWs.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            try {
+              currentWs.close();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, 20_000);
+    };
+
+    currentWs.onmessage = (event) => {
+      lastActivityAt = Date.now();
       try {
         const parsed = JSON.parse(event.data) as WSMessage;
+        if (parsed.type === 'pong') return;
         onMessage(parsed);
       } catch {
         // ignore malformed WS frames
       }
     };
 
-    ws.onclose = () => {
-      if (!closed && inMemoryToken) {
-        retryTimer = setTimeout(connect, 2500);
+    currentWs.onerror = () => {
+      if (currentWs.readyState === WebSocket.OPEN || currentWs.readyState === WebSocket.CONNECTING) {
+        try {
+          currentWs.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    currentWs.onclose = () => {
+      if (ws === currentWs) {
+        clearTimers();
+        if (!closed && inMemoryToken) {
+          retryTimer = setTimeout(connect, 2500);
+        }
       }
     };
   };
 
+  const handleOnline = () => {
+    if (!closed && inMemoryToken) {
+      connect();
+    }
+  };
+
+  const handleVisibility = () => {
+    if (
+      document.visibilityState === 'visible' &&
+      !closed &&
+      inMemoryToken &&
+      (!ws || ws.readyState !== WebSocket.OPEN)
+    ) {
+      connect();
+    }
+  };
+
+  activeReconnectTrigger = () => {
+    if (!closed && inMemoryToken) {
+      connect();
+    }
+  };
+
+  window.addEventListener('online', handleOnline);
+  document.addEventListener('visibilitychange', handleVisibility);
   connect();
 
   return () => {
     closed = true;
-    if (retryTimer) clearTimeout(retryTimer);
+    activeReconnectTrigger = null;
+    window.removeEventListener('online', handleOnline);
+    document.removeEventListener('visibilitychange', handleVisibility);
+    clearTimers();
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       ws.close();
     }

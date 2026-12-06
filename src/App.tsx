@@ -27,8 +27,8 @@ import {
   api,
   AuthStatusResponse,
   AdminBootstrapPayload,
-  ClientDashboardPayload,
-  connectRealtimeWS
+  connectRealtimeWS,
+  forceReconnectRealtimeWS,
 } from './utils/api';
 import { Navbar } from './components/Navbar';
 import { Dashboard } from './components/Dashboard';
@@ -45,7 +45,6 @@ import { SettingsView } from './components/SettingsView';
 import { DocumentPrintModal, DocumentType } from './components/DocumentPrintModal';
 import { TicketPrintModal } from './components/TicketPrintModal';
 import { LoginView } from './components/LoginView';
-import { ClientPortalView } from './components/ClientPortalView';
 import { WhatsAppSessionView, SendWhatsAppPayload } from './components/WhatsAppSessionView';
 import { ClientsView } from './components/ClientsView';
 import type { AppliedAIQuotePayload } from './components/AIMarketQuotePanel';
@@ -124,14 +123,6 @@ export default function App() {
     setNotifications(data.notifications);
   }, []);
 
-  const applyClientDashboard = useCallback((data: ClientDashboardPayload) => {
-    setSettings(data.settings);
-    setOrders(data.orders);
-    setQuotes(data.quotes);
-    setInvoices(data.invoices);
-    setNotifications(data.notifications);
-  }, []);
-
   // Load initial auth status & branding
   const fetchAuthStatus = useCallback(async () => {
     try {
@@ -170,7 +161,7 @@ export default function App() {
     document.documentElement.classList.add(`theme-${settings.theme}`);
   }, [settings.theme]);
 
-  // Load role-specific data after authentication
+  // Load admin data after authentication
   useEffect(() => {
     if (!currentUser) return;
     let active = true;
@@ -178,21 +169,16 @@ export default function App() {
 
     const loadData = async () => {
       try {
-        if (currentUser.role === 'admin') {
-          const [data, waStatus] = await Promise.all([
-            api.getAdminBootstrap(),
-            api.getWhatsAppStatus().catch(() => null),
-          ]);
-          if (active) {
-            applyAdminBootstrap(data);
-            if (waStatus) {
-              setWhatsappSession(waStatus.session);
-              setWhatsappLogs(waStatus.logs);
-            }
+        const [data, waStatus] = await Promise.all([
+          api.getAdminBootstrap(),
+          api.getWhatsAppStatus().catch(() => null),
+        ]);
+        if (active) {
+          applyAdminBootstrap(data);
+          if (waStatus) {
+            setWhatsappSession(waStatus.session);
+            setWhatsappLogs(waStatus.logs);
           }
-        } else {
-          const data = await api.getClientDashboard();
-          if (active) applyClientDashboard(data);
         }
       } finally {
         if (active) setDataLoading(false);
@@ -203,23 +189,26 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [currentUser, applyAdminBootstrap, applyClientDashboard]);
+  }, [currentUser, applyAdminBootstrap]);
 
   // Connect real-time WebSocket for status notifications & live state sync
   useEffect(() => {
     if (!currentUser) return;
     const disconnect = connectRealtimeWS((msg) => {
-      if (msg.type === 'notification' && msg.notification) {
+      if (msg.type === 'connected') {
+        api.getWhatsAppStatus().then((wa) => {
+          setWhatsappSession(wa.session);
+          setWhatsappLogs(wa.logs);
+        }).catch(() => {});
+      } else if (msg.type === 'notification' && msg.notification) {
         setNotifications(prev => [msg.notification!, ...prev.filter(n => n.id !== msg.notification!.id)].slice(0, 60));
         setLiveToast(msg.notification);
         setTimeout(() => {
           setLiveToast(curr => (curr?.id === msg.notification?.id ? null : curr));
         }, 6500);
-      } else if (msg.type === 'admin:sync' && currentUser.role === 'admin' && msg.data) {
+      } else if (msg.type === 'admin:sync' && msg.data) {
         applyAdminBootstrap(msg.data as AdminBootstrapPayload);
-      } else if (msg.type === 'client:sync' && currentUser.role === 'client' && msg.data) {
-        applyClientDashboard(msg.data as ClientDashboardPayload);
-      } else if (msg.type === 'whatsapp:status' && currentUser.role === 'admin' && msg.whatsapp) {
+      } else if (msg.type === 'whatsapp:status' && msg.whatsapp) {
         setWhatsappSession(msg.whatsapp);
         if (Array.isArray(msg.whatsappLogs)) {
           setWhatsappLogs(msg.whatsappLogs);
@@ -228,7 +217,28 @@ export default function App() {
     });
 
     return disconnect;
-  }, [currentUser, applyAdminBootstrap, applyClientDashboard]);
+  }, [currentUser, applyAdminBootstrap]);
+
+  // Lightweight HTTP polling fallback so WhatsApp & panel never desync if WS flickers
+  useEffect(() => {
+    if (!currentUser) return;
+    const isActivePhase =
+      currentTab === 'whatsapp' ||
+      whatsappSession.status === 'connecting' ||
+      whatsappSession.status === 'qr_ready' ||
+      whatsappSession.status === 'pairing_code_ready' ||
+      whatsappSession.status === 'error';
+    const intervalMs = isActivePhase ? 4000 : 25000;
+
+    const timer = setInterval(() => {
+      api.getWhatsAppStatus().then((res) => {
+        setWhatsappSession(res.session);
+        setWhatsappLogs(res.logs);
+      }).catch(() => {});
+    }, intervalMs);
+
+    return () => clearInterval(timer);
+  }, [currentUser, currentTab, whatsappSession.status]);
 
   const handleAuthenticated = async (user: AuthUser) => {
     setCurrentUser(user);
@@ -411,11 +421,6 @@ export default function App() {
     setNotifications(res.notifications);
   };
 
-  const handleMarkClientNotificationsRead = async () => {
-    const res = await api.markClientNotificationsRead();
-    applyClientDashboard(res);
-  };
-
   // --- WHATSAPP SESSION & DIRECT DISPATCH ---
   const showQuickToast = (title: string, message: string) => {
     const toast: StatusNotification = {
@@ -428,7 +433,6 @@ export default function App() {
       message,
       createdAt: new Date().toISOString(),
       readByAdmin: true,
-      readByClient: true,
     };
     setLiveToast(toast);
     setTimeout(() => {
@@ -437,6 +441,7 @@ export default function App() {
   };
 
   const handleRefreshWhatsAppStatus = async () => {
+    forceReconnectRealtimeWS();
     const res = await api.getWhatsAppStatus();
     setWhatsappSession(res.session);
     setWhatsappLogs(res.logs);
@@ -461,9 +466,23 @@ export default function App() {
   };
 
   const handleRepairWhatsAppSessions = async () => {
+    forceReconnectRealtimeWS();
     const res = await api.repairWhatsAppSessions();
     setWhatsappSession(res.session);
     setWhatsappLogs(res.logs);
+  };
+
+  const handleRepairWhatsAppConnection = async (fullReset = false) => {
+    forceReconnectRealtimeWS();
+    const [res, bootstrap] = await Promise.all([
+      api.repairWhatsAppConnection(fullReset),
+      api.getAdminBootstrap().catch(() => null),
+    ]);
+    setWhatsappSession(res.session);
+    setWhatsappLogs(res.logs);
+    if (bootstrap) {
+      applyAdminBootstrap(bootstrap);
+    }
   };
 
   const handleDeleteWhatsAppHistoryItem = async (logId: string) => {
@@ -515,30 +534,12 @@ export default function App() {
     );
   }
 
-  // Unauthenticated -> Show Admin / Client Login
+  // Unauthenticated -> Show Admin Login
   if (!currentUser && authStatus) {
     return (
       <LoginView
         authStatus={authStatus}
         onAuthenticated={handleAuthenticated}
-      />
-    );
-  }
-
-  // Client Authenticated -> Dedicated Client Portal
-  if (currentUser?.role === 'client') {
-    return (
-      <ClientPortalView
-        user={currentUser}
-        settings={settings}
-        orders={orders}
-        quotes={quotes}
-        invoices={invoices}
-        notifications={notifications}
-        liveToast={liveToast}
-        onDismissToast={() => setLiveToast(null)}
-        onMarkNotificationsRead={handleMarkClientNotificationsRead}
-        onLogout={handleLogout}
       />
     );
   }
@@ -774,6 +775,7 @@ export default function App() {
             onConnectPairing={handleConnectWhatsAppPairing}
             onLogout={handleLogoutWhatsApp}
             onRepairSessions={handleRepairWhatsAppSessions}
+            onRepairConnection={handleRepairWhatsAppConnection}
             onDeleteHistoryItem={handleDeleteWhatsAppHistoryItem}
             onClearHistory={handleClearWhatsAppHistory}
             onRefreshStatus={handleRefreshWhatsAppStatus}

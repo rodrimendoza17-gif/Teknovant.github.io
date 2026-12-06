@@ -105,7 +105,6 @@ function createInitialDB(): WorkshopDB {
         status: 'listo',
         createdAt: new Date(Date.now() - 2 * 3600 * 1000).toISOString(),
         readByAdmin: false,
-        readByClient: false,
       },
     ],
     whatsappMessages: [],
@@ -186,14 +185,13 @@ export function computeOrderTotal(order: RepairOrder): number {
 
 export function addNotification(
   db: WorkshopDB,
-  input: Omit<StatusNotification, 'id' | 'createdAt' | 'readByAdmin' | 'readByClient'>
+  input: Omit<StatusNotification, 'id' | 'createdAt' | 'readByAdmin'>
 ): StatusNotification {
   const notif: StatusNotification = {
     ...input,
     id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
     readByAdmin: false,
-    readByClient: false,
   };
   db.notifications = [notif, ...db.notifications].slice(0, 60);
   return notif;
@@ -201,157 +199,6 @@ export function addNotification(
 
 export function getStatusDisplayLabel(status: OrderStatus): string {
   return STATUS_NAMES[status] || status;
-}
-
-export function isClientRecordMatch(
-  recordPhone: string | undefined,
-  recordEmail: string | undefined,
-  clientPhone: string | undefined,
-  clientEmail: string | undefined
-): boolean {
-  const targetPhone = normalizePhone(clientPhone);
-  const targetEmail = normalizeEmail(clientEmail);
-  const recPhone = normalizePhone(recordPhone);
-  const recEmail = normalizeEmail(recordEmail);
-
-  if (targetPhone && recPhone && targetPhone === recPhone) {
-    return true;
-  }
-  if (targetEmail && recEmail && targetEmail === recEmail) {
-    return true;
-  }
-  return false;
-}
-
-export function verifyClientAccess(
-  db: WorkshopDB,
-  contact: string,
-  folio: string
-): {
-  matched: boolean;
-  displayName: string;
-  phone: string;
-  email?: string;
-} {
-  const trimmedContact = contact.trim();
-  const trimmedFolio = folio.trim().toLowerCase();
-  if (!trimmedContact || !trimmedFolio) {
-    return { matched: false, displayName: '', phone: '' };
-  }
-
-  const isEmail = trimmedContact.includes('@');
-  const normEmail = isEmail ? normalizeEmail(trimmedContact) : '';
-  const normPhone = !isEmail ? normalizePhone(trimmedContact) : '';
-
-  const matchContact = (phone?: string, email?: string) => {
-    if (isEmail && normEmail) {
-      return normalizeEmail(email) === normEmail;
-    }
-    if (!isEmail && normPhone) {
-      return normalizePhone(phone) === normPhone;
-    }
-    return false;
-  };
-
-  const matchedOrder = db.orders.find(
-    (o) =>
-      o.orderNumber.toLowerCase() === trimmedFolio &&
-      matchContact(o.clientPhone, o.clientEmail)
-  );
-  if (matchedOrder) {
-    return {
-      matched: true,
-      displayName: matchedOrder.clientName,
-      phone: matchedOrder.clientPhone,
-      email: matchedOrder.clientEmail,
-    };
-  }
-
-  const matchedQuote = db.quotes.find(
-    (q) =>
-      q.quoteNumber.toLowerCase() === trimmedFolio &&
-      matchContact(q.clientPhone, q.clientEmail)
-  );
-  if (matchedQuote) {
-    return {
-      matched: true,
-      displayName: matchedQuote.clientName,
-      phone: matchedQuote.clientPhone,
-      email: matchedQuote.clientEmail,
-    };
-  }
-
-  const matchedInvoice = db.invoices.find(
-    (inv) =>
-      inv.invoiceNumber.toLowerCase() === trimmedFolio &&
-      matchContact(inv.clientPhone, inv.clientEmail)
-  );
-  if (matchedInvoice) {
-    return {
-      matched: true,
-      displayName: matchedInvoice.clientName,
-      phone: matchedInvoice.clientPhone,
-      email: matchedInvoice.clientEmail,
-    };
-  }
-
-  return { matched: false, displayName: '', phone: '' };
-}
-
-export function getClientScopedData(
-  db: WorkshopDB,
-  phone: string | undefined,
-  email: string | undefined
-) {
-  const orders = db.orders.filter((o) =>
-    isClientRecordMatch(o.clientPhone, o.clientEmail, phone, email)
-  );
-  const quotes = db.quotes.filter((q) =>
-    isClientRecordMatch(q.clientPhone, q.clientEmail, phone, email)
-  );
-  const invoices = db.invoices.filter((inv) =>
-    isClientRecordMatch(inv.clientPhone, inv.clientEmail, phone, email)
-  );
-  const notifications = db.notifications.filter((n) =>
-    isClientRecordMatch(n.clientPhone, undefined, phone, email)
-  );
-
-  return {
-    settings: {
-      name: db.settings.name,
-      slogan: db.settings.slogan,
-      nitRfc: db.settings.nitRfc,
-      phone: db.settings.phone,
-      whatsapp: db.settings.whatsapp,
-      email: db.settings.email,
-      address: db.settings.address,
-      city: db.settings.city,
-      currency: db.settings.currency,
-      logoUrl: db.settings.logoUrl,
-      defaultWarrantyDays: db.settings.defaultWarrantyDays,
-      taxRate: db.settings.taxRate,
-      entryTerms: db.settings.entryTerms,
-      deliveryTerms: db.settings.deliveryTerms,
-      invoiceTerms: db.settings.invoiceTerms,
-      ticketTerms: db.settings.ticketTerms,
-      ticketFooterNote: db.settings.ticketFooterNote,
-      theme: db.settings.theme,
-      technicians: [],
-      bankName: db.settings.bankName,
-      bankAccountType: db.settings.bankAccountType,
-      bankAccountNumber: db.settings.bankAccountNumber,
-      bankAccountHolder: db.settings.bankAccountHolder,
-      bankPaymentNotes: db.settings.bankPaymentNotes,
-      cardPaymentNotes: db.settings.cardPaymentNotes,
-      acceptedPaymentMethods: db.settings.acceptedPaymentMethods,
-      documentFooterNote: db.settings.documentFooterNote,
-      compactPrintMode: db.settings.compactPrintMode,
-    } as WorkshopSettings,
-    orders,
-    quotes,
-    invoices,
-    notifications,
-  };
 }
 
 export function resetServerDB(): WorkshopDB {
