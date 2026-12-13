@@ -341,6 +341,8 @@ export interface WhatsAppSessionState {
   connectedPhone?: string | null;
   connectedName?: string | null;
   lastError?: string | null;
+  hasSavedSession?: boolean;
+  reconnectAttempt?: number;
   updatedAt: string;
 }
 

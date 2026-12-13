@@ -23,7 +23,8 @@ import {
   ArrowRight,
   Loader2,
   ExternalLink,
-  Paperclip
+  Paperclip,
+  PackageSearch
 } from 'lucide-react';
 import {
   RepairOrder,
@@ -63,6 +64,7 @@ interface OrderDetailModalProps {
   onClose: () => void;
   whatsappConnected?: boolean;
   onSendWhatsApp?: (payload: SendWhatsAppPayload) => Promise<void>;
+  onSearchPartForOrder?: (order: RepairOrder) => void;
 }
 
 const ALL_STATUSES: OrderStatus[] = [
@@ -85,7 +87,8 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   onEditOrder,
   onClose,
   whatsappConnected = false,
-  onSendWhatsApp
+  onSendWhatsApp,
+  onSearchPartForOrder
 }) => {
   const currency = settings.currency || '$';
   const totals = calculateOrderTotals(order);
@@ -496,6 +499,18 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               <Printer className="w-4 h-4 text-cyan-400" />
               <span>Remisión</span>
             </button>
+
+            {onSearchPartForOrder && (
+              <button
+                type="button"
+                onClick={() => onSearchPartForOrder(order)}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-950 hover:bg-indigo-900 text-indigo-200 border border-indigo-400/40 rounded-xl text-xs font-bold transition cursor-pointer"
+                title="Buscar refacciones compatibles en línea con IA"
+              >
+                <PackageSearch className="w-4 h-4 text-cyan-300" />
+                <span className="hidden md:inline">Buscar Refacción IA</span>
+              </button>
+            )}
 
             {order.status === 'entregado' || order.status === 'listo' ? (
               <button
@@ -1001,10 +1016,22 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               
               {/* Add Part Form */}
               <div className="bg-[#0d1733] p-4 rounded-xl border border-cyan-500/20 space-y-3">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
-                  <Plus className="w-4 h-4" />
-                  Agregar Repuesto o Insumo Utilizado
-                </h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
+                    <Plus className="w-4 h-4" />
+                    Agregar Repuesto o Insumo Utilizado
+                  </h4>
+                  {onSearchPartForOrder && (
+                    <button
+                      type="button"
+                      onClick={() => onSearchPartForOrder(order)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gradient-to-r from-cyan-600 to-indigo-600 hover:from-cyan-500 hover:to-indigo-500 text-white text-[11px] font-bold transition cursor-pointer"
+                    >
+                      <PackageSearch className="w-3.5 h-3.5" />
+                      <span>Buscar en Línea con IA (Costo, Envío y Compatibilidad)</span>
+                    </button>
+                  )}
+                </div>
 
                 <form onSubmit={handleAddPart} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
                   <div className="sm:col-span-2">
@@ -1188,12 +1215,40 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                     </div>
 
                     <div className="col-span-2">
-                      <label className="block text-zinc-400 mb-1">Garantía Otorgada (Días):</label>
+                      <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                        <label className="text-zinc-400">Garantía Otorgada (Días):</label>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {[
+                            { days: 0, text: '0d Sin' },
+                            { days: 15, text: '15d Incell' },
+                            { days: 30, text: '30d OLED' },
+                            { days: 60, text: '60d' },
+                            { days: 90, text: '90d' },
+                          ].map((preset) => (
+                            <button
+                              key={preset.days}
+                              type="button"
+                              onClick={() => onUpdateOrder({ ...order, warrantyDays: preset.days })}
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
+                                order.warrantyDays === preset.days
+                                  ? preset.days === 0
+                                    ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                    : preset.days === 30
+                                    ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                    : 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                                  : 'bg-[#060b18] border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              {preset.text}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                       <input
                         type="number"
                         min="0"
                         value={order.warrantyDays}
-                        onChange={(e) => onUpdateOrder({ ...order, warrantyDays: Number(e.target.value) || 0 })}
+                        onChange={(e) => onUpdateOrder({ ...order, warrantyDays: Math.max(0, Number(e.target.value) || 0) })}
                         className="w-full text-xs rounded-lg border border-cyan-500/30 bg-[#060b18] px-2.5 py-1.5 text-white font-mono"
                       />
                     </div>

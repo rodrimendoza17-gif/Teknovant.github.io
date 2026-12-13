@@ -583,7 +583,9 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
         };
       case 'connecting':
         return {
-          label: 'CONECTANDO CON WHATSAPP...',
+          label: session.hasSavedSession
+            ? 'RECONECTANDO SESIÓN GUARDADA...'
+            : 'CONECTANDO CON WHATSAPP...',
           badgeClass: 'bg-amber-950/90 text-amber-300 border-amber-500/50',
           dotClass: 'bg-amber-400 animate-pulse',
         };
@@ -743,6 +745,38 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
               </div>
             ) : (
               <div className="space-y-4">
+                {session.hasSavedSession && (
+                  <div className="p-4 rounded-2xl bg-emerald-950/35 border border-emerald-500/45 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="text-[10px] text-emerald-400 uppercase font-bold block">
+                          Sesión Vinculada Guardada
+                        </span>
+                        <p className="text-xs text-white font-bold mt-0.5">
+                          {session.connectedName || 'WhatsApp del Taller'}{' '}
+                          {session.connectedPhone ? `(${session.connectedPhone})` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-zinc-300 leading-relaxed">
+                      Tu vinculación sigue guardada; no necesitas generar un código nuevo ni escanear QR otra vez.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => handleRepairConnection(false)}
+                      disabled={repairLoading || sessionActionLoading}
+                      className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-600 hover:from-emerald-400 hover:to-cyan-500 text-white font-bold text-xs shadow-lg transition disabled:opacity-60 cursor-pointer"
+                    >
+                      {repairLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-4 h-4" />
+                      )}
+                      <span>Reconectar Sesión Guardada (Sin Código)</span>
+                    </button>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-2 gap-1.5 bg-[#070b16] p-1 rounded-xl border border-cyan-500/20 text-xs">
                   <button
                     type="button"
@@ -795,7 +829,9 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
                           <div className="flex flex-col items-center gap-2 py-4">
                             <Loader2 className="w-8 h-8 text-cyan-400 animate-spin" />
                             <span className="text-xs text-cyan-300 font-bold">
-                              Generando código QR de WhatsApp...
+                              {session.hasSavedSession
+                                ? `Reconectando con tu sesión guardada${session.reconnectAttempt ? ` (intento ${session.reconnectAttempt})` : ''}...`
+                                : 'Generando código QR de WhatsApp...'}
                             </span>
                           </div>
                         ) : (
@@ -821,12 +857,21 @@ export const WhatsAppSessionView: React.FC<WhatsAppSessionViewProps> = ({
                         <QrCode className="w-4 h-4" />
                       )}
                       <span>
-                        {session.qrDataUrl ? 'Regenerar Código QR' : 'Generar QR de WhatsApp'}
+                        {session.hasSavedSession
+                          ? 'Conectar Sesión Guardada'
+                          : session.qrDataUrl
+                          ? 'Regenerar Código QR'
+                          : 'Generar QR de WhatsApp'}
                       </span>
                     </button>
                   </div>
                 ) : (
                   <form onSubmit={handleStartPairing} className="space-y-3">
+                    {session.hasSavedSession && (
+                      <div className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/35 text-[11px] text-amber-200">
+                        Ya hay una sesión guardada. Pedir un código de 8 dígitos reemplazará la vinculación actual; si es el mismo teléfono, usa arriba &quot;Reconectar Sesión Guardada&quot;.
+                      </div>
+                    )}
                     <div>
                       <label className="block text-[11px] text-zinc-300 mb-1">
                         Teléfono del Taller (con código de país, sin +)

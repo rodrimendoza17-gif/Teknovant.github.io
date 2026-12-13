@@ -3,6 +3,11 @@ import { PenTool, X } from 'lucide-react';
 import type { Invoice, RepairOrder, WorkshopSettings } from '../types/workshop';
 import { formatAmountInput, parseAmountInput } from './EditablePngRemisionSheet';
 import { SignaturePad } from './SignaturePad';
+import {
+  WarrantyShieldBadge,
+  inferDefaultWarrantyTypeLabel,
+  resolveWarrantyDisplay,
+} from './WarrantyShieldBadge';
 import notaPagoAssetUrl from '../assets/images/nota_pago_teknovant_clean_1796441224761.jpg';
 
 export const PNG_PAYMENT_NOTE_ASSET_URL = notaPagoAssetUrl;
@@ -30,6 +35,8 @@ export interface EditablePngPaymentNoteFields {
   clientSignatureUrl?: string;
   clientSignatureText: string;
   deliveredBy: string;
+  warrantyDays: number;
+  warrantyTypeLabel: string;
 }
 
 const PAYMENT_METHOD_LABELS: Record<string, string> = {
@@ -63,6 +70,7 @@ export function buildInitialPngPaymentNoteFields(params: {
   const now = new Date();
 
   if (!order && !invoice) {
+    const defaultDays = Math.max(0, Math.round(Number(settings?.defaultWarrantyDays ?? 30) || 0));
     return {
       folio: '',
       day: String(now.getDate()).padStart(2, '0'),
@@ -86,6 +94,8 @@ export function buildInitialPngPaymentNoteFields(params: {
       clientSignatureUrl: undefined,
       clientSignatureText: '',
       deliveredBy: settings?.name || 'TEKNOVANT',
+      warrantyDays: defaultDays,
+      warrantyTypeLabel: inferDefaultWarrantyTypeLabel(defaultDays),
     };
   }
 
@@ -96,6 +106,10 @@ export function buildInitialPngPaymentNoteFields(params: {
     const total = Number(invoice.total) || 0;
     const paidNow = isPaid ? total : 0;
     const remaining = isPaid ? 0 : total;
+    const matchDays = invoice.warrantyText?.match(/(\d+)\s*d[ií]as/i);
+    const invDays = matchDays
+      ? Math.max(0, Number.parseInt(matchDays[1], 10))
+      : Math.max(0, Math.round(Number(settings?.defaultWarrantyDays ?? 30) || 0));
 
     const lines = invoice.items.map(
       (it) => `• ${it.quantity}x ${it.description} ($${formatAmountInput(it.total)} MXN)`
@@ -135,6 +149,8 @@ export function buildInitialPngPaymentNoteFields(params: {
       clientSignatureUrl: undefined,
       clientSignatureText: invoice.clientName || '',
       deliveredBy: settings?.technicians?.[0] || settings?.name || 'TEKNOVANT',
+      warrantyDays: invDays,
+      warrantyTypeLabel: inferDefaultWarrantyTypeLabel(invDays),
     };
   }
 
@@ -189,7 +205,16 @@ export function buildInitialPngPaymentNoteFields(params: {
   if (activeOrder.priceAdjustmentNote?.trim()) {
     detailLines.push(`• Nota: ${activeOrder.priceAdjustmentNote.trim()}`);
   }
-  detailLines.push(`• Garantía: ${activeOrder.warrantyDays || settings?.defaultWarrantyDays || 60} días`);
+  const resolvedDays =
+    activeOrder.warrantyDays !== undefined && activeOrder.warrantyDays !== null
+      ? Math.max(0, Math.round(Number(activeOrder.warrantyDays) || 0))
+      : Math.max(0, Math.round(Number(settings?.defaultWarrantyDays ?? 30) || 0));
+  const resolvedTypeLabel = inferDefaultWarrantyTypeLabel(resolvedDays);
+  detailLines.push(
+    resolvedDays === 0
+      ? '• Garantía acordada: Sin garantía (0 días)'
+      : `• Garantía acordada: ${resolvedDays} días (${resolvedTypeLabel})`
+  );
 
   const methodKey = invoice?.paymentMethod || activeOrder.paymentMethod || 'efectivo';
 
@@ -221,6 +246,8 @@ export function buildInitialPngPaymentNoteFields(params: {
         ? ''
         : activeOrder.clientName || '',
     deliveredBy: activeOrder.technicianAssigned || settings?.name || 'TEKNOVANT',
+    warrantyDays: resolvedDays,
+    warrantyTypeLabel: resolvedTypeLabel,
   };
 }
 
@@ -591,6 +618,55 @@ export const EditablePngPaymentNoteSheet: React.FC<EditablePngPaymentNoteSheetPr
             PAGADO ✓
           </div>
         )}
+
+        {/* 5. CLÁUSULA #2: GARANTÍA ACORDADA DINÁMICA + DIBUJO GRANDE */}
+        {(() => {
+          const warrantyInfo = resolveWarrantyDisplay(
+            fields.warrantyDays,
+            fields.warrantyTypeLabel
+          );
+          return (
+            <>
+              <div
+                style={{
+                  left: '8.2%',
+                  top: '71.15%',
+                  width: '71.8%',
+                  height: '6.7%',
+                }}
+                className="pointer-events-none absolute flex flex-col justify-center pr-1 overflow-hidden"
+              >
+                <div
+                  style={{ fontSize: '1.28cqw', lineHeight: '1.18' }}
+                  className="font-extrabold text-blue-950 tracking-tight uppercase truncate"
+                >
+                  {warrantyInfo.paymentHeading}
+                </div>
+                <p
+                  style={{ fontSize: '1.13cqw', lineHeight: '1.26' }}
+                  className="text-slate-900 font-semibold mt-[0.3cqw]"
+                >
+                  {warrantyInfo.paymentBody}
+                </p>
+              </div>
+
+              <div
+                style={{
+                  left: '81.2%',
+                  top: '70.85%',
+                  width: '15.6%',
+                  height: '7.05%',
+                }}
+                className="pointer-events-none absolute flex items-center justify-center"
+              >
+                <WarrantyShieldBadge
+                  warrantyDays={fields.warrantyDays}
+                  warrantyTypeLabel={fields.warrantyTypeLabel}
+                />
+              </div>
+            </>
+          );
+        })()}
 
         {/* 6. AUTORIZACIÓN Y FIRMAS - FIRMA DEL CLIENTE (RECIBE) */}
         <div

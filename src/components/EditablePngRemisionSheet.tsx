@@ -2,6 +2,11 @@ import React, { useState } from 'react';
 import { PenTool, X } from 'lucide-react';
 import { RepairOrder } from '../types/workshop';
 import { SignaturePad } from './SignaturePad';
+import {
+  WarrantyShieldBadge,
+  inferDefaultWarrantyTypeLabel,
+  resolveWarrantyDisplay,
+} from './WarrantyShieldBadge';
 
 export const PNG_FORM_ASSET_URL =
   '/assets/aistudio/Formulario_de_servicio_t_cnico_TEKNOVANT_3f172a5e.png';
@@ -29,6 +34,8 @@ export interface EditablePngRemisionFields {
   clientSignatureUrl?: string;
   clientSignatureText: string;
   receivedBy: string;
+  warrantyDays: number;
+  warrantyTypeLabel: string;
 }
 
 const PAYMENT_METHOD_LABELS: Record<string, string> = {
@@ -68,10 +75,12 @@ export function parseAmountInput(raw: string): number {
 export function buildInitialPngRemisionFields(
   order?: RepairOrder,
   totalAmount?: number,
-  balanceDueAmount?: number
+  balanceDueAmount?: number,
+  defaultWarrantyDays = 30
 ): EditablePngRemisionFields {
   if (!order) {
     const now = new Date();
+    const safeDefaultDays = Math.max(0, Math.round(Number(defaultWarrantyDays) || 0));
     return {
       folio: '',
       day: String(now.getDate()).padStart(2, '0'),
@@ -95,6 +104,8 @@ export function buildInitialPngRemisionFields(
       clientSignatureUrl: undefined,
       clientSignatureText: '',
       receivedBy: 'TEKNOVANT',
+      warrantyDays: safeDefaultDays,
+      warrantyTypeLabel: inferDefaultWarrantyTypeLabel(safeDefaultDays),
     };
   }
 
@@ -149,6 +160,15 @@ export function buildInitialPngRemisionFields(
     clientSignatureUrl: order.signatureEntryUrl,
     clientSignatureText: order.signatureEntryUrl ? '' : '',
     receivedBy: order.technicianAssigned || 'TEKNOVANT',
+    warrantyDays:
+      order.warrantyDays !== undefined && order.warrantyDays !== null
+        ? Math.max(0, Math.round(Number(order.warrantyDays) || 0))
+        : Math.max(0, Math.round(Number(defaultWarrantyDays) || 30)),
+    warrantyTypeLabel: inferDefaultWarrantyTypeLabel(
+      order.warrantyDays !== undefined && order.warrantyDays !== null
+        ? Math.max(0, Math.round(Number(order.warrantyDays) || 0))
+        : Math.max(0, Math.round(Number(defaultWarrantyDays) || 30))
+    ),
   };
 }
 
@@ -491,6 +511,55 @@ export const EditablePngRemisionSheet: React.FC<EditablePngRemisionSheetProps> =
           }}
           className={fieldBaseClass}
         />
+
+        {/* 5. CLÁUSULA #4: GARANTÍA ACORDADA DINÁMICA + DIBUJO GRANDE */}
+        {(() => {
+          const warrantyInfo = resolveWarrantyDisplay(
+            fields.warrantyDays,
+            fields.warrantyTypeLabel
+          );
+          return (
+            <>
+              <div
+                style={{
+                  left: '8.3%',
+                  top: '64.45%',
+                  width: '72.5%',
+                  height: '5.9%',
+                }}
+                className="pointer-events-none absolute flex flex-col justify-center pr-1 overflow-hidden"
+              >
+                <div
+                  style={{ fontSize: '1.30cqw', lineHeight: '1.18' }}
+                  className="font-extrabold text-blue-950 tracking-tight uppercase truncate"
+                >
+                  {warrantyInfo.remisionHeading}
+                </div>
+                <p
+                  style={{ fontSize: '1.11cqw', lineHeight: '1.24' }}
+                  className="text-slate-900 font-semibold mt-[0.25cqw]"
+                >
+                  {warrantyInfo.remisionBody}
+                </p>
+              </div>
+
+              <div
+                style={{
+                  left: '82.2%',
+                  top: '63.95%',
+                  width: '14.2%',
+                  height: '6.8%',
+                }}
+                className="pointer-events-none absolute flex items-center justify-center"
+              >
+                <WarrantyShieldBadge
+                  warrantyDays={fields.warrantyDays}
+                  warrantyTypeLabel={fields.warrantyTypeLabel}
+                />
+              </div>
+            </>
+          );
+        })()}
 
         {/* 6. AUTORIZACIÓN Y FIRMAS - FIRMA DEL CLIENTE */}
         <div

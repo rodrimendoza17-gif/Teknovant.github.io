@@ -7,6 +7,10 @@ import type { EditablePngQuoteFields } from '../components/EditablePngQuoteSheet
 import { PNG_QUOTE_ASSET_URL } from '../components/EditablePngQuoteSheet';
 import type { RepairOrder, Quote, Invoice, WorkshopSettings } from '../types/workshop';
 import { calculateOrderTotals, formatCurrency } from './whatsapp';
+import {
+  inferDefaultWarrantyTypeLabel,
+  resolveWarrantyDisplay,
+} from '../components/WarrantyShieldBadge';
 
 export interface GeneratedPdfResult {
   blob: Blob;
@@ -236,6 +240,295 @@ function drawWrappedRuledLines(
   ctx.restore();
 }
 
+function drawWarrantyClauseBox(
+  ctx: CanvasRenderingContext2D,
+  heading: string,
+  body: string,
+  xPct: number,
+  yPct: number,
+  wPct: number,
+  hPct: number,
+  headingCqw: number,
+  bodyCqw: number,
+  canvasW: number,
+  canvasH: number
+) {
+  const x = (xPct / 100) * canvasW;
+  const y = (yPct / 100) * canvasH;
+  const w = (wPct / 100) * canvasW;
+  const h = (hPct / 100) * canvasH;
+
+  const headingFontPx = (headingCqw / 100) * canvasW;
+  const bodyFontPx = (bodyCqw / 100) * canvasW;
+  const maxWidth = Math.max(20, w - canvasW * 0.008);
+  const family = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, y, w, h);
+  ctx.clip();
+
+  // Fit heading cleanly on single line
+  let hFont = headingFontPx;
+  ctx.font = `800 ${hFont}px ${family}`;
+  while (hFont > canvasW * 0.0095 && ctx.measureText(heading).width > maxWidth) {
+    hFont -= 0.6;
+    ctx.font = `800 ${hFont}px ${family}`;
+  }
+
+  // Word-wrap body text
+  ctx.font = `600 ${bodyFontPx}px ${family}`;
+  const words = body.split(/\s+/).filter(Boolean);
+  const bodyLines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+    } else {
+      if (current) bodyLines.push(current);
+      current = word;
+    }
+  }
+  if (current) bodyLines.push(current);
+
+  const visibleBodyLines = bodyLines.slice(0, 3);
+  const bodyLineStep = bodyFontPx * 1.24;
+  const totalBlockH = hFont * 1.2 + visibleBodyLines.length * bodyLineStep;
+  let cursorY = y + Math.max(hFont * 0.85, (h - totalBlockH) / 2 + hFont * 0.82);
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#172554';
+  ctx.font = `800 ${hFont}px ${family}`;
+  ctx.fillText(heading, x, cursorY);
+
+  cursorY += bodyLineStep * 1.02;
+  ctx.fillStyle = '#0f172a';
+  ctx.font = `600 ${bodyFontPx}px ${family}`;
+  for (const line of visibleBodyLines) {
+    ctx.fillText(line, x, cursorY);
+    cursorY += bodyLineStep;
+  }
+
+  ctx.restore();
+}
+
+function drawWarrantyShieldBadgeCanvas(
+  ctx: CanvasRenderingContext2D,
+  warrantyDays: number,
+  warrantyTypeLabel: string | undefined,
+  xPct: number,
+  yPct: number,
+  wPct: number,
+  hPct: number,
+  canvasW: number,
+  canvasH: number
+) {
+  const info = resolveWarrantyDisplay(warrantyDays, warrantyTypeLabel);
+  const boxX = (xPct / 100) * canvasW;
+  const boxY = (yPct / 100) * canvasH;
+  const boxW = (wPct / 100) * canvasW;
+  const boxH = (hPct / 100) * canvasH;
+
+  // Match SVG viewBox="0 0 144 104" aspect ratio cleanly inside box
+  const scale = Math.min(boxW / 144, boxH / 104);
+  const offsetX = boxX + (boxW - 144 * scale) / 2;
+  const offsetY = boxY + (boxH - 104 * scale) / 2;
+
+  const palette =
+    info.accentTone === 'none'
+      ? {
+          rimTop: '#e2e8f0',
+          rimMid: '#94a3b8',
+          rimBot: '#475569',
+          bodyTop: '#334155',
+          bodyBot: '#0f172a',
+          innerStroke: '#f59e0b',
+          headerColor: '#fcd34d',
+          numberColor: '#ffffff',
+          daysColor: '#fed7aa',
+          ribbonFill: '#b45309',
+          ribbonStroke: '#fde68a',
+          ribbonText: '#ffffff',
+        }
+      : info.accentTone === 'oled'
+      ? {
+          rimTop: '#ecfeff',
+          rimMid: '#34d399',
+          rimBot: '#047857',
+          bodyTop: '#065f46',
+          bodyBot: '#091a3a',
+          innerStroke: '#6ee7b7',
+          headerColor: '#a7f3d0',
+          numberColor: '#ffffff',
+          daysColor: '#6ee7b7',
+          ribbonFill: '#047857',
+          ribbonStroke: '#a7f3d0',
+          ribbonText: '#ffffff',
+        }
+      : info.accentTone === 'incell'
+      ? {
+          rimTop: '#e0f2fe',
+          rimMid: '#38bdf8',
+          rimBot: '#1d4ed8',
+          bodyTop: '#0369a1',
+          bodyBot: '#0f172a',
+          innerStroke: '#7dd3fc',
+          headerColor: '#bae6fd',
+          numberColor: '#ffffff',
+          daysColor: '#7dd3fc',
+          ribbonFill: '#1d4ed8',
+          ribbonStroke: '#bae6fd',
+          ribbonText: '#ffffff',
+        }
+      : {
+          rimTop: '#fef3c7',
+          rimMid: '#60a5fa',
+          rimBot: '#1e3a8a',
+          bodyTop: '#1e40af',
+          bodyBot: '#091229',
+          innerStroke: '#fbbf24',
+          headerColor: '#fde68a',
+          numberColor: '#ffffff',
+          daysColor: '#93c5fd',
+          ribbonFill: '#1e3a8a',
+          ribbonStroke: '#fbbf24',
+          ribbonText: '#fef3c7',
+        };
+
+  const traceShieldPath = (topY: number, rightX: number, midY: number, botY: number, leftX: number, rimTopY: number) => {
+    ctx.beginPath();
+    ctx.moveTo(72, topY);
+    ctx.lineTo(rightX, rimTopY);
+    ctx.lineTo(rightX, midY);
+    ctx.bezierCurveTo(rightX, midY + 25, 95, botY - 8, 72, botY);
+    ctx.bezierCurveTo(49, botY - 8, leftX, midY + 25, leftX, midY);
+    ctx.lineTo(leftX, rimTopY);
+    ctx.closePath();
+  };
+
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+
+  // Drop shadow
+  ctx.save();
+  ctx.translate(1.5, 2.5);
+  traceShieldPath(6, 118, 48, 99, 26, 16);
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.22)';
+  ctx.fill();
+  ctx.restore();
+
+  // Metallic Outer Rim
+  traceShieldPath(5, 118, 47, 98, 26, 15);
+  const rimGrad = ctx.createLinearGradient(0, 5, 0, 98);
+  rimGrad.addColorStop(0, palette.rimTop);
+  rimGrad.addColorStop(0.5, palette.rimMid);
+  rimGrad.addColorStop(1, palette.rimBot);
+  ctx.fillStyle = rimGrad;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  // Inner Shield Body
+  ctx.beginPath();
+  ctx.moveTo(72, 9.5);
+  ctx.lineTo(113.5, 18.5);
+  ctx.lineTo(113.5, 46.5);
+  ctx.bezierCurveTo(113.5, 69, 92.5, 84.5, 72, 93);
+  ctx.bezierCurveTo(51.5, 84.5, 30.5, 69, 30.5, 46.5);
+  ctx.lineTo(30.5, 18.5);
+  ctx.closePath();
+  const bodyGrad = ctx.createLinearGradient(0, 9.5, 0, 93);
+  bodyGrad.addColorStop(0, palette.bodyTop);
+  bodyGrad.addColorStop(1, palette.bodyBot);
+  ctx.fillStyle = bodyGrad;
+  ctx.fill();
+  ctx.strokeStyle = palette.innerStroke;
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // Top Gloss Highlight
+  ctx.beginPath();
+  ctx.moveTo(72, 10.5);
+  ctx.lineTo(112, 19);
+  ctx.lineTo(112, 36);
+  ctx.bezierCurveTo(95, 31, 54, 36, 32, 45);
+  ctx.lineTo(32, 19);
+  ctx.closePath();
+  const glossGrad = ctx.createLinearGradient(32, 10.5, 112, 45);
+  glossGrad.addColorStop(0, 'rgba(255, 255, 255, 0.30)');
+  glossGrad.addColorStop(0.6, 'rgba(255, 255, 255, 0.05)');
+  glossGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = glossGrad;
+  ctx.fill();
+
+  // Side decorative laurel accents
+  ctx.strokeStyle = palette.innerStroke;
+  ctx.globalAlpha = 0.55;
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(18, 38);
+  ctx.bezierCurveTo(14, 45, 14, 55, 19, 63);
+  ctx.moveTo(126, 38);
+  ctx.bezierCurveTo(130, 45, 130, 55, 125, 63);
+  ctx.stroke();
+  ctx.fillStyle = palette.innerStroke;
+  ctx.beginPath();
+  ctx.arc(15.5, 50, 1.8, 0, Math.PI * 2);
+  ctx.arc(128.5, 50, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  const fontFam = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+
+  // Header: GARANTÍA
+  ctx.fillStyle = palette.headerColor;
+  ctx.font = `900 8.6px ${fontFam}`;
+  ctx.fillText('GARANTÍA', 72, 25.5);
+
+  // Giant Number
+  const numStr = String(info.days);
+  const numPx = numStr.length >= 3 ? 31 : 38;
+  ctx.font = `900 ${numPx}px ${fontFam}`;
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.45)';
+  ctx.fillText(numStr, 72, 57.5);
+  ctx.fillStyle = palette.numberColor;
+  ctx.fillText(numStr, 72, 56);
+
+  // DÍAS label
+  ctx.fillStyle = palette.daysColor;
+  ctx.font = `900 9.0px ${fontFam}`;
+  ctx.fillText(info.days === 1 ? 'DÍA' : 'DÍAS', 72, 68.5);
+
+  // Bottom Ribbon Banner
+  ctx.beginPath();
+  ctx.moveTo(17, 75);
+  ctx.lineTo(127, 75);
+  ctx.lineTo(122, 83.5);
+  ctx.lineTo(127, 92);
+  ctx.lineTo(17, 92);
+  ctx.lineTo(22, 83.5);
+  ctx.closePath();
+  ctx.fillStyle = palette.ribbonFill;
+  ctx.fill();
+  ctx.strokeStyle = palette.ribbonStroke;
+  ctx.lineWidth = 1.25;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  ctx.fillStyle = palette.ribbonText;
+  ctx.font = `900 8.2px ${fontFam}`;
+  ctx.fillText(info.ribbonText, 72, 86.5);
+
+  ctx.restore();
+}
+
 export async function renderPngRemisionComposite(
   fields: EditablePngRemisionFields
 ): Promise<{ previewPngUrl: string; pdfJpegUrl: string }> {
@@ -354,6 +647,33 @@ export async function renderPngRemisionComposite(
     canvasW,
     canvasH,
   });
+
+  // 5. Cláusula #4: Garantía Acordada + Dibujo de Escudo Grande
+  const remWarrantyInfo = resolveWarrantyDisplay(fields.warrantyDays, fields.warrantyTypeLabel);
+  drawWarrantyClauseBox(
+    ctx,
+    remWarrantyInfo.remisionHeading,
+    remWarrantyInfo.remisionBody,
+    8.3,
+    64.45,
+    72.5,
+    5.9,
+    1.3,
+    1.11,
+    canvasW,
+    canvasH
+  );
+  drawWarrantyShieldBadgeCanvas(
+    ctx,
+    fields.warrantyDays,
+    fields.warrantyTypeLabel,
+    82.2,
+    63.95,
+    14.2,
+    6.8,
+    canvasW,
+    canvasH
+  );
 
   // 6. Firmas
   if (fields.clientSignatureUrl) {
@@ -560,6 +880,33 @@ export async function renderPngPaymentNoteComposite(
     ctx.fillText('PAGADO ✓', 0, 1);
     ctx.restore();
   }
+
+  // 5. Cláusula #2: Garantía Acordada + Dibujo de Escudo Grande
+  const noteWarrantyInfo = resolveWarrantyDisplay(fields.warrantyDays, fields.warrantyTypeLabel);
+  drawWarrantyClauseBox(
+    ctx,
+    noteWarrantyInfo.paymentHeading,
+    noteWarrantyInfo.paymentBody,
+    8.2,
+    71.15,
+    71.8,
+    6.7,
+    1.28,
+    1.13,
+    canvasW,
+    canvasH
+  );
+  drawWarrantyShieldBadgeCanvas(
+    ctx,
+    fields.warrantyDays,
+    fields.warrantyTypeLabel,
+    81.2,
+    70.85,
+    15.6,
+    7.05,
+    canvasW,
+    canvasH
+  );
 
   // 6. Firmas
   if (fields.clientSignatureUrl) {
@@ -1081,7 +1428,17 @@ export async function generateStandardDocumentPdf(params: {
         color: type === 'recibo_entrega' && order.status === 'entregado' ? [4, 120, 87] : [185, 28, 28],
       }
     );
-    addLine(`Garantia: ${order.warrantyDays} dias`, { size: isTicket ? 7.5 : 8.5 });
+    const wDays =
+      order.warrantyDays !== undefined && order.warrantyDays !== null
+        ? Math.max(0, Math.round(Number(order.warrantyDays) || 0))
+        : 30;
+    const wTier = inferDefaultWarrantyTypeLabel(wDays);
+    addLine(
+      wDays === 0
+        ? 'Garantia acordada: Sin garantia (0 dias)'
+        : `Garantia acordada: ${wDays} dias (${wTier})`,
+      { size: isTicket ? 7.5 : 8.5, bold: true }
+    );
     const terms = type === 'remision_entrada' ? settings.entryTerms : settings.deliveryTerms;
     if (terms) {
       addDivider();

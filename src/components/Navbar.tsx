@@ -18,7 +18,8 @@ import {
   LogOut,
   CheckCheck,
   MessageSquare,
-  Users
+  Users,
+  PackageSearch
 } from 'lucide-react';
 import { WorkshopSettings, StatusNotification, AuthUser } from '../types/workshop';
 
@@ -75,6 +76,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'inventory', label: 'Mercancía', icon: Package, badge: lowStockCount > 0 ? lowStockCount : undefined, badgeColor: 'amber' },
     { id: 'pos', label: 'Punto Venta', icon: ShoppingBag },
     { id: 'quotes', label: 'Cotizaciones IA', icon: FileSpreadsheet },
+    { id: 'parts', label: 'Refacciones IA', icon: PackageSearch },
     { id: 'invoices', label: 'Facturas', icon: Receipt },
     { id: 'whatsapp', label: 'WhatsApp', icon: MessageSquare, statusDot: whatsappConnected ? 'emerald' : 'amber' },
     { id: 'tracker', label: 'Rastreo', icon: Search },

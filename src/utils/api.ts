@@ -24,25 +24,65 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
-async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && options.body) {
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit & { timeoutMs?: number } = {}
+): Promise<T> {
+  const { timeoutMs, signal: externalSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has('Content-Type') && fetchOptions.body) {
     headers.set('Content-Type', 'application/json');
   }
   if (inMemoryToken) {
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
-  const response = await fetch(path, {
-    ...options,
-    headers,
-  });
+  let timeoutController: AbortController | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
 
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || `Error del servidor (${response.status})`);
+  if (timeoutMs && timeoutMs > 0) {
+    timeoutController = new AbortController();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        timeoutController.abort();
+      } else {
+        externalSignal.addEventListener('abort', () => timeoutController?.abort(), { once: true });
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      timeoutController?.abort();
+    }, timeoutMs);
   }
-  return data as T;
+
+  try {
+    const response = await fetch(path, {
+      ...fetchOptions,
+      headers,
+      signal: timeoutController ? timeoutController.signal : externalSignal,
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData.error || `Error del servidor (${response.status})`);
+    }
+    const contentType = response.headers.get('content-type') || '';
+    if (response.status !== 204 && !contentType.includes('application/json')) {
+      throw new Error('Respuesta inesperada del servidor (se esperaba JSON).');
+    }
+    const data = await response.json().catch(() => {
+      throw new Error('Respuesta JSON inválida del servidor.');
+    });
+    return data as T;
+  } catch (err: unknown) {
+    if (timedOut) {
+      throw new Error('La consulta tardó demasiado tiempo en responder. Intenta de nuevo.');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export interface AuthStatusResponse {
@@ -89,6 +129,81 @@ export interface AIProvidersStatus {
   custom: boolean;
   availableProviders: AIProviderId[];
   defaultProvider: AIProviderId | 'none';
+}
+
+export interface PartsSearchRequest {
+  device: string;
+  partType?: string;
+  partQuery?: string;
+  qualityPreference?: string;
+  urgency?: 'urgente' | 'normal' | 'economica';
+  region?: string;
+  city?: string;
+  currency?: string;
+  workshopName?: string;
+  provider?: 'auto' | AIProviderId;
+}
+
+export interface PartSupplierOption {
+  storeName: string;
+  storeType?: string;
+  listingTitle: string;
+  qualityGrade?: string;
+  partCost: number;
+  shippingCost: number;
+  totalCost: number;
+  deliveryDaysMin?: number;
+  deliveryDaysMax?: number;
+  deliveryTimeLabel: string;
+  speedTier?: 'mismo_dia' | 'express_24_48h' | 'rapido_3_5d' | 'importacion';
+  compatibilityStatus?: 'compatible' | 'verificar_version' | 'riesgo';
+  compatibilityNote?: string;
+  searchUrl?: string;
+  isExactProductUrl?: boolean;
+  priceVerified?: boolean;
+  highlights?: string[];
+}
+
+export interface PartsSearchAnalysis {
+  partTitle: string;
+  deviceNormalized?: string;
+  regionUsed?: string;
+  currencyLabel?: string;
+  marketOverview?: string;
+  searchGrounded?: boolean;
+  fastestRecommendation?: {
+    supplierName: string;
+    listingTitle?: string;
+    deliveryEstimate: string;
+    estimatedTotalCost: number;
+    reason?: string;
+    actionTip?: string;
+  };
+  compatibilitySummary?: {
+    status: 'compatible' | 'verificar_version' | 'riesgo';
+    confidenceLabel?: string;
+    subModelsToCheck?: string[];
+    technicalNotes?: string[];
+  };
+  suppliers: PartSupplierOption[];
+  localAlternativesTip?: string;
+  buyingWarnings?: string[];
+}
+
+export interface PartsSearchResponse {
+  partsAnalysis: PartsSearchAnalysis;
+  sources?: { title: string; url: string; isDirectProduct?: boolean }[];
+  searchGrounded?: boolean;
+  providerUsed?: AIProviderId;
+  modelUsed?: string;
+  generatedAt?: string;
+}
+
+export interface PartsSearchDraft {
+  orderId?: string;
+  device?: string;
+  partType?: string;
+  partQuery?: string;
 }
 
 export const api = {
@@ -271,6 +386,15 @@ export const api = {
     }>('/api/ai/market-quote', {
       method: 'POST',
       body: JSON.stringify(payload),
+      timeoutMs: 45_000,
+    }),
+
+  searchOnlineParts: (payload: PartsSearchRequest, signal?: AbortSignal) =>
+    apiRequest<PartsSearchResponse>('/api/ai/parts-search', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 45_000,
+      signal,
     }),
 
   // WhatsApp Linked-Device Session & Direct Messaging (Admin Only)
@@ -386,7 +510,8 @@ export function connectRealtimeWS(
       lastActivityAt = Date.now();
       heartbeatTimer = setInterval(() => {
         if (closed || ws !== currentWs) return;
-        if (Date.now() - lastActivityAt > 45_000) {
+        // Chrome throttles background-tab setInterval timers up to ~60s; allow 120s before declaring stale
+        if (Date.now() - lastActivityAt > 120_000) {
           try {
             currentWs.close();
           } catch {
@@ -405,7 +530,7 @@ export function connectRealtimeWS(
             }
           }
         }
-      }, 20_000);
+      }, 25_000);
     };
 
     currentWs.onmessage = (event) => {
@@ -446,12 +571,14 @@ export function connectRealtimeWS(
   };
 
   const handleVisibility = () => {
-    if (
-      document.visibilityState === 'visible' &&
-      !closed &&
-      inMemoryToken &&
-      (!ws || ws.readyState !== WebSocket.OPEN)
-    ) {
+    if (document.visibilityState !== 'visible' || closed || !inMemoryToken) return;
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      connect();
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }));
+    } catch {
       connect();
     }
   };

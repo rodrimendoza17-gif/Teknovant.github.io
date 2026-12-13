@@ -49,6 +49,7 @@ import {
   EditablePngQuoteFields,
   buildInitialPngQuoteFields
 } from './EditablePngQuoteSheet';
+import { inferDefaultWarrantyTypeLabel } from './WarrantyShieldBadge';
 import {
   renderPngRemisionComposite,
   generatePngRemisionPdf,
@@ -123,7 +124,12 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
   const totals = linkedOrder ? calculateOrderTotals(linkedOrder) : null;
 
   const [pngFields, setPngFields] = useState<EditablePngRemisionFields>(() =>
-    buildInitialPngRemisionFields(linkedOrder, totals?.total, totals?.balanceDue)
+    buildInitialPngRemisionFields(
+      linkedOrder,
+      totals?.total,
+      totals?.balanceDue,
+      settings.defaultWarrantyDays
+    )
   );
   const [paymentNoteFields, setPaymentNoteFields] = useState<EditablePngPaymentNoteFields>(() =>
     buildInitialPngPaymentNoteFields({
@@ -150,7 +156,14 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
   useEffect(() => {
     setPrintFormat(isOfficialPngType ? 'png_oficial' : 'a4');
     const nextTotals = linkedOrder ? calculateOrderTotals(linkedOrder) : null;
-    setPngFields(buildInitialPngRemisionFields(linkedOrder, nextTotals?.total, nextTotals?.balanceDue));
+    setPngFields(
+      buildInitialPngRemisionFields(
+        linkedOrder,
+        nextTotals?.total,
+        nextTotals?.balanceDue,
+        settings.defaultWarrantyDays
+      )
+    );
     setPaymentNoteFields(
       buildInitialPngPaymentNoteFields({
         order: linkedOrder,
@@ -176,6 +189,7 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     linkedOrder?.depositPaid,
     linkedOrder?.laborCost,
     linkedOrder?.paymentMethod,
+    linkedOrder?.warrantyDays,
     linkedOrder?.signatureEntryUrl,
     linkedOrder?.signatureDeliveryUrl,
     linkedOrder?.reportedFault,
@@ -186,6 +200,7 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     linkedOrder?.model,
     linkedOrder?.serialOrImei,
     linkedOrder?.technicianAssigned,
+    settings.defaultWarrantyDays,
     invoice?.id,
     invoice?.paymentStatus,
     invoice?.total,
@@ -430,6 +445,50 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     setSavedPngFeedback(false);
   };
 
+  const handleWarrantyChange = (nextDaysRaw: number, customTypeLabel?: string) => {
+    const safeDays = Math.max(0, Math.round(Number(nextDaysRaw) || 0));
+    const resolvedType =
+      customTypeLabel !== undefined
+        ? customTypeLabel
+        : inferDefaultWarrantyTypeLabel(safeDays);
+
+    if (isPaymentNotePng) {
+      const warrantyBullet =
+        safeDays === 0
+          ? '• Garantía acordada: Sin garantía (0 días)'
+          : `• Garantía acordada: ${safeDays} días (${resolvedType || inferDefaultWarrantyTypeLabel(safeDays)})`;
+      const existingLines = paymentNoteFields.repairDetails.split(/\r?\n/);
+      const idx = existingLines.findIndex((line) =>
+        /^•?\s*garant[ií]a/i.test(line.trim())
+      );
+      let nextDetails = paymentNoteFields.repairDetails;
+      if (idx >= 0) {
+        existingLines[idx] = warrantyBullet;
+        nextDetails = existingLines.join('\n');
+      } else if (nextDetails.trim()) {
+        nextDetails = `${nextDetails.trimEnd()}\n${warrantyBullet}`;
+      } else {
+        nextDetails = warrantyBullet;
+      }
+
+      setPaymentNoteFields((prev) => ({
+        ...prev,
+        warrantyDays: safeDays,
+        warrantyTypeLabel: resolvedType,
+        repairDetails: nextDetails,
+      }));
+    } else if (isIntakeRemisionPng) {
+      setPngFields((prev) => ({
+        ...prev,
+        warrantyDays: safeDays,
+        warrantyTypeLabel: resolvedType,
+      }));
+    }
+
+    setPngDirty(true);
+    setSavedPngFeedback(false);
+  };
+
   const handleResetPngFromOrder = () => {
     if (isPaymentNotePng) {
       setPaymentNoteFields(
@@ -444,7 +503,14 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     } else if (isQuotePng) {
       setQuoteFields(buildInitialPngQuoteFields({ quote, settings }));
     } else {
-      setPngFields(buildInitialPngRemisionFields(linkedOrder, totals?.total, totals?.balanceDue));
+      setPngFields(
+        buildInitialPngRemisionFields(
+          linkedOrder,
+          totals?.total,
+          totals?.balanceDue,
+          settings.defaultWarrantyDays
+        )
+      );
     }
     setPngDirty(false);
   };
@@ -455,7 +521,14 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
     } else if (isQuotePng) {
       setQuoteFields(buildInitialPngQuoteFields({ settings }));
     } else {
-      setPngFields(buildInitialPngRemisionFields(undefined));
+      setPngFields(
+        buildInitialPngRemisionFields(
+          undefined,
+          undefined,
+          undefined,
+          settings.defaultWarrantyDays
+        )
+      );
     }
     setPngDirty(false);
   };
@@ -505,6 +578,7 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
           serialOrImei: paymentNoteFields.serialOrImei.trim(),
           depositPaid: nextDeposit,
           paymentMethod: mappedPayment,
+          warrantyDays: Math.max(0, Math.round(Number(paymentNoteFields.warrantyDays) || 0)),
           signatureDeliveryUrl: paymentNoteFields.clientSignatureUrl,
           technicianAssigned: paymentNoteFields.technician.trim() || linkedOrder.technicianAssigned,
         };
@@ -548,6 +622,7 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
         laborCost: nextLaborCost,
         depositPaid: nextDeposit,
         paymentMethod: mappedPayment,
+        warrantyDays: Math.max(0, Math.round(Number(pngFields.warrantyDays) || 0)),
         signatureEntryUrl: pngFields.clientSignatureUrl,
         technicianAssigned: pngFields.receivedBy.trim() || linkedOrder.technicianAssigned,
       };
@@ -793,6 +868,84 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
                   </button>
                 )}
             </div>
+
+            {(isIntakeRemisionPng || isPaymentNotePng) && (() => {
+              const activeWarrantyDays = isPaymentNotePng
+                ? paymentNoteFields.warrantyDays
+                : pngFields.warrantyDays;
+              const activeWarrantyType = isPaymentNotePng
+                ? paymentNoteFields.warrantyTypeLabel
+                : pngFields.warrantyTypeLabel;
+              const presets: Array<{ days: number; label: string; short: string }> = [
+                { days: 0, label: 'Sin garantía', short: 'Sin garantía (0d)' },
+                { days: 15, label: 'Incell - Económico', short: '15d Incell / Econ.' },
+                { days: 30, label: 'OLED - Original', short: '30d OLED / Orig.' },
+                { days: 60, label: 'Acordada en taller', short: '60 días' },
+                { days: 90, label: 'Acordada en taller', short: '90 días' },
+              ];
+              return (
+                <div className="w-full pt-1.5 mt-0.5 border-t border-blue-200/80 dark:border-cyan-500/20 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-bold text-blue-950 dark:text-cyan-200">
+                      <ShieldCheck className="w-3.5 h-3.5 text-cyan-500" />
+                      Garantía acordada:
+                    </span>
+                    {presets.map((p) => {
+                      const isActive =
+                        activeWarrantyDays === p.days &&
+                        (p.days === 0 ||
+                          p.days === 60 ||
+                          p.days === 90 ||
+                          activeWarrantyType === p.label);
+                      return (
+                        <button
+                          key={p.short}
+                          type="button"
+                          onClick={() => handleWarrantyChange(p.days, p.label)}
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-bold transition cursor-pointer ${
+                            isActive
+                              ? p.days === 0
+                                ? 'bg-amber-600 border-amber-500 text-white shadow-xs'
+                                : p.days === 30
+                                ? 'bg-emerald-600 border-emerald-500 text-white shadow-xs'
+                                : 'bg-cyan-600 border-cyan-500 text-white shadow-xs'
+                              : 'bg-white dark:bg-zinc-900 border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          {p.short}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <label className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                      Días:
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={365}
+                      value={activeWarrantyDays}
+                      onChange={(e) => handleWarrantyChange(Number(e.target.value) || 0)}
+                      className="w-16 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 text-xs font-mono font-bold text-zinc-900 dark:text-white outline-none focus:border-cyan-500"
+                    />
+                    <label className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300 ml-1">
+                      Tipo:
+                    </label>
+                    <input
+                      type="text"
+                      value={activeWarrantyType}
+                      placeholder="Ej. Incell / OLED / General"
+                      onChange={(e) =>
+                        handleWarrantyChange(activeWarrantyDays, e.target.value)
+                      }
+                      className="w-36 sm:w-40 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 py-0.5 text-xs font-medium text-zinc-900 dark:text-white outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         )}
 
@@ -919,7 +1072,10 @@ export const DocumentPrintModal: React.FC<DocumentPrintModalProps> = ({
                 )}
                 {type === 'recibo_entrega' && (
                   <div className="text-[9.5px] text-emerald-800 font-bold bg-emerald-50 px-1 py-0.2 rounded border border-emerald-200 mt-0.5">
-                    Garantía: {order?.warrantyDays || settings.defaultWarrantyDays || 60} días
+                    Garantía:{' '}
+                    {(order?.warrantyDays ?? settings.defaultWarrantyDays ?? 30) === 0
+                      ? 'Sin garantía (0 días)'
+                      : `${order?.warrantyDays ?? settings.defaultWarrantyDays ?? 30} días`}
                   </div>
                 )}
               </div>

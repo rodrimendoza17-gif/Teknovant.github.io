@@ -29,6 +29,7 @@ import {
   AdminBootstrapPayload,
   connectRealtimeWS,
   forceReconnectRealtimeWS,
+  PartsSearchDraft,
 } from './utils/api';
 import { Navbar } from './components/Navbar';
 import { Dashboard } from './components/Dashboard';
@@ -47,6 +48,7 @@ import { TicketPrintModal } from './components/TicketPrintModal';
 import { LoginView } from './components/LoginView';
 import { WhatsAppSessionView, SendWhatsAppPayload } from './components/WhatsAppSessionView';
 import { ClientsView } from './components/ClientsView';
+import { PartsFinderView } from './components/PartsFinderView';
 import type { AppliedAIQuotePayload } from './components/AIMarketQuotePanel';
 import { buildInitialPngRemisionFields } from './components/EditablePngRemisionSheet';
 import { buildInitialPngQuoteFields } from './components/EditablePngQuoteSheet';
@@ -83,6 +85,7 @@ export default function App() {
 
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [quoteDraft, setQuoteDraft] = useState<AppliedAIQuotePayload | null>(null);
+  const [partsSearchDraft, setPartsSearchDraft] = useState<PartsSearchDraft | null>(null);
 
   // Modals state
   const [showOrderModal, setShowOrderModal] = useState(false);
@@ -111,16 +114,29 @@ export default function App() {
     isOpen: false
   });
 
+  const applyWhatsAppResponse = useCallback(
+    (res?: { session?: WhatsAppSessionState; logs?: WhatsAppDispatchLog[] } | null) => {
+      if (res?.session && typeof res.session.status === 'string') {
+        setWhatsappSession(res.session);
+      }
+      if (Array.isArray(res?.logs)) {
+        setWhatsappLogs(res.logs);
+      }
+    },
+    []
+  );
+
   const applyAdminBootstrap = useCallback((data: AdminBootstrapPayload) => {
-    setSettings(data.settings);
+    if (!data || typeof data !== 'object') return;
+    if (data.settings && typeof data.settings === 'object') setSettings(data.settings);
     if (Array.isArray(data.clients)) setClients(data.clients);
-    setOrders(data.orders);
-    setQuotes(data.quotes);
-    setInvoices(data.invoices);
-    setMerchandise(data.merchandise);
-    setPOSSales(data.posSales);
-    setServices(data.services);
-    setNotifications(data.notifications);
+    if (Array.isArray(data.orders)) setOrders(data.orders);
+    if (Array.isArray(data.quotes)) setQuotes(data.quotes);
+    if (Array.isArray(data.invoices)) setInvoices(data.invoices);
+    if (Array.isArray(data.merchandise)) setMerchandise(data.merchandise);
+    if (Array.isArray(data.posSales)) setPOSSales(data.posSales);
+    if (Array.isArray(data.services)) setServices(data.services);
+    if (Array.isArray(data.notifications)) setNotifications(data.notifications);
   }, []);
 
   // Load initial auth status & branding
@@ -128,7 +144,7 @@ export default function App() {
     try {
       const status = await api.getAuthStatus();
       setAuthStatus(status);
-      if (status.branding) {
+      if (status?.branding) {
         setSettings(prev => ({
           ...prev,
           name: status.branding.name || prev.name,
@@ -139,6 +155,8 @@ export default function App() {
           city: status.branding.city || prev.city,
         }));
       }
+    } catch {
+      // Ignore transient auth check error; UI falls back gracefully
     } finally {
       setAuthLoading(false);
     }
@@ -175,11 +193,10 @@ export default function App() {
         ]);
         if (active) {
           applyAdminBootstrap(data);
-          if (waStatus) {
-            setWhatsappSession(waStatus.session);
-            setWhatsappLogs(waStatus.logs);
-          }
+          applyWhatsAppResponse(waStatus);
         }
+      } catch {
+        // Ignore transient bootstrap error
       } finally {
         if (active) setDataLoading(false);
       }
@@ -189,7 +206,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [currentUser, applyAdminBootstrap]);
+  }, [currentUser, applyAdminBootstrap, applyWhatsAppResponse]);
 
   // Connect real-time WebSocket for status notifications & live state sync
   useEffect(() => {
@@ -197,8 +214,7 @@ export default function App() {
     const disconnect = connectRealtimeWS((msg) => {
       if (msg.type === 'connected') {
         api.getWhatsAppStatus().then((wa) => {
-          setWhatsappSession(wa.session);
-          setWhatsappLogs(wa.logs);
+          applyWhatsAppResponse(wa);
         }).catch(() => {});
       } else if (msg.type === 'notification' && msg.notification) {
         setNotifications(prev => [msg.notification!, ...prev.filter(n => n.id !== msg.notification!.id)].slice(0, 60));
@@ -208,7 +224,7 @@ export default function App() {
         }, 6500);
       } else if (msg.type === 'admin:sync' && msg.data) {
         applyAdminBootstrap(msg.data as AdminBootstrapPayload);
-      } else if (msg.type === 'whatsapp:status' && msg.whatsapp) {
+      } else if (msg.type === 'whatsapp:status' && msg.whatsapp && typeof msg.whatsapp.status === 'string') {
         setWhatsappSession(msg.whatsapp);
         if (Array.isArray(msg.whatsappLogs)) {
           setWhatsappLogs(msg.whatsappLogs);
@@ -217,28 +233,40 @@ export default function App() {
     });
 
     return disconnect;
-  }, [currentUser, applyAdminBootstrap]);
+  }, [currentUser, applyAdminBootstrap, applyWhatsAppResponse]);
 
   // Lightweight HTTP polling fallback so WhatsApp & panel never desync if WS flickers
   useEffect(() => {
     if (!currentUser) return;
+    const currentWaStatus = whatsappSession?.status;
     const isActivePhase =
       currentTab === 'whatsapp' ||
-      whatsappSession.status === 'connecting' ||
-      whatsappSession.status === 'qr_ready' ||
-      whatsappSession.status === 'pairing_code_ready' ||
-      whatsappSession.status === 'error';
+      currentWaStatus === 'connecting' ||
+      currentWaStatus === 'qr_ready' ||
+      currentWaStatus === 'pairing_code_ready' ||
+      currentWaStatus === 'error';
     const intervalMs = isActivePhase ? 4000 : 25000;
 
-    const timer = setInterval(() => {
+    const syncStatus = () => {
       api.getWhatsAppStatus().then((res) => {
-        setWhatsappSession(res.session);
-        setWhatsappLogs(res.logs);
+        applyWhatsAppResponse(res);
       }).catch(() => {});
-    }, intervalMs);
+    };
 
-    return () => clearInterval(timer);
-  }, [currentUser, currentTab, whatsappSession.status]);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncStatus();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    const timer = setInterval(syncStatus, intervalMs);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      clearInterval(timer);
+    };
+  }, [currentUser, currentTab, whatsappSession?.status, applyWhatsAppResponse]);
 
   const handleAuthenticated = async (user: AuthUser) => {
     setCurrentUser(user);
@@ -295,7 +323,7 @@ export default function App() {
       });
     }
 
-    if (opts.sendWhatsAppPdf && whatsappSession.status === 'connected') {
+    if (opts.sendWhatsAppPdf && whatsappSession?.status === 'connected') {
       try {
         const totals = calculateOrderTotals(res.order);
         const fields = buildInitialPngRemisionFields(res.order, totals.total, totals.balanceDue);
@@ -342,7 +370,7 @@ export default function App() {
     if (Array.isArray(res.clients)) setClients(res.clients);
     setNotifications(res.notifications);
 
-    if (opts?.sendWhatsAppPdf && whatsappSession.status === 'connected') {
+    if (opts?.sendWhatsAppPdf && whatsappSession?.status === 'connected') {
       try {
         const quoteFields = buildInitialPngQuoteFields({ quote: res.quote, settings });
         const pdf = await generatePngQuotePdf(quoteFields);
@@ -443,33 +471,28 @@ export default function App() {
   const handleRefreshWhatsAppStatus = async () => {
     forceReconnectRealtimeWS();
     const res = await api.getWhatsAppStatus();
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleConnectWhatsAppQR = async () => {
     const res = await api.connectWhatsAppQR();
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleConnectWhatsAppPairing = async (phone: string) => {
     const res = await api.connectWhatsAppPairing(phone);
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleLogoutWhatsApp = async () => {
     const res = await api.logoutWhatsApp();
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleRepairWhatsAppSessions = async () => {
     forceReconnectRealtimeWS();
     const res = await api.repairWhatsAppSessions();
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleRepairWhatsAppConnection = async (fullReset = false) => {
@@ -478,8 +501,7 @@ export default function App() {
       api.repairWhatsAppConnection(fullReset),
       api.getAdminBootstrap().catch(() => null),
     ]);
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
     if (bootstrap) {
       applyAdminBootstrap(bootstrap);
     }
@@ -487,14 +509,12 @@ export default function App() {
 
   const handleDeleteWhatsAppHistoryItem = async (logId: string) => {
     const res = await api.deleteWhatsAppHistoryItem(logId);
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleClearWhatsAppHistory = async () => {
     const res = await api.clearWhatsAppHistory();
-    setWhatsappSession(res.session);
-    setWhatsappLogs(res.logs);
+    applyWhatsAppResponse(res);
   };
 
   const handleSendWhatsAppDirect = async (payload: SendWhatsAppPayload): Promise<WhatsAppDispatchLog> => {
@@ -545,7 +565,7 @@ export default function App() {
   }
 
   const lowStockCount = merchandise.filter(m => m.stock <= m.minStock).length;
-  const isWhatsAppConnected = whatsappSession.status === 'connected';
+  const isWhatsAppConnected = whatsappSession?.status === 'connected';
 
   return (
     <div className="min-h-screen flex flex-col bg-[#070b14] cyber-grid text-zinc-100 selection:bg-cyan-500 selection:text-black">
@@ -743,6 +763,17 @@ export default function App() {
           />
         )}
 
+        {/* AI Online Parts Finder */}
+        {currentTab === 'parts' && (
+          <PartsFinderView
+            orders={orders}
+            settings={settings}
+            onUpdateOrder={handleUpdateOrder}
+            initialDraft={partsSearchDraft}
+            onClearDraft={() => setPartsSearchDraft(null)}
+          />
+        )}
+
         {/* Invoices with List + Grouped by Client View */}
         {currentTab === 'invoices' && (
           <InvoicesView
@@ -849,6 +880,15 @@ export default function App() {
           onClose={() => setSelectedOrderForDetail(null)}
           whatsappConnected={isWhatsAppConnected}
           onSendWhatsApp={handleSendWhatsApp}
+          onSearchPartForOrder={(ord) => {
+            setPartsSearchDraft({
+              orderId: ord.id,
+              device: `${ord.brand} ${ord.model}`.trim(),
+              partQuery: ord.reportedFault || '',
+            });
+            setSelectedOrderForDetail(null);
+            setCurrentTab('parts');
+          }}
         />
       )}
 

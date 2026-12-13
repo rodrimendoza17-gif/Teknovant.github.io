@@ -220,11 +220,15 @@ function getGeminiClient(useVertexAi = false) {
     return new GoogleGenAI({
       apiKey,
       vertexai: true,
+      httpOptions: {
+        timeout: 20_000,
+      },
     });
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 20_000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -292,14 +296,23 @@ interface MarketQuoteRequest {
 }
 
 function extractJsonFromText(text: string): unknown {
+  const tryParse = (candidate: string): unknown => {
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      const cleaned = candidate.replace(/,\s*([}\]])/g, '$1');
+      return JSON.parse(cleaned);
+    }
+  };
+
   const trimmed = text.trim();
   try {
-    return JSON.parse(trimmed);
+    return tryParse(trimmed);
   } catch {
     const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenceMatch && fenceMatch[1]) {
       try {
-        return JSON.parse(fenceMatch[1].trim());
+        return tryParse(fenceMatch[1].trim());
       } catch {
         // continue
       }
@@ -307,7 +320,20 @@ function extractJsonFromText(text: string): unknown {
     const start = trimmed.indexOf('{');
     const end = trimmed.lastIndexOf('}');
     if (start !== -1 && end !== -1 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
+      try {
+        return tryParse(trimmed.slice(start, end + 1));
+      } catch {
+        // continue
+      }
+    }
+    const arrStart = trimmed.indexOf('[');
+    const arrEnd = trimmed.lastIndexOf(']');
+    if (arrStart !== -1 && arrEnd !== -1 && arrEnd > arrStart) {
+      try {
+        return tryParse(trimmed.slice(arrStart, arrEnd + 1));
+      } catch {
+        // throw friendly message below
+      }
     }
     throw new Error('La respuesta del modelo no tuvo formato JSON válido.');
   }
@@ -429,18 +455,20 @@ async function callOpenAICompatibleMarketQuote(options: {
 async function callProviderMarketQuote(
   provider: AIProviderId,
   systemInstruction: string,
-  userPrompt: string
+  userPrompt: string,
+  options?: { preferSearch?: boolean }
 ): Promise<{
   rawText: string;
   modelUsed: string;
   sources: Array<{ title: string; url: string }>;
+  searchGrounded?: boolean;
 }> {
   if (provider === 'gemini') {
-    return callGeminiMarketQuote(systemInstruction, userPrompt);
+    return callGeminiMarketQuote(systemInstruction, userPrompt, options);
   }
   if (provider === 'claude') {
     const res = await callClaudeMarketQuote(systemInstruction, userPrompt);
-    return { ...res, sources: [] };
+    return { ...res, sources: [], searchGrounded: false };
   }
   if (provider === 'openai') {
     const apiKey = process.env.OPENAI_API_KEY?.trim();
@@ -532,26 +560,50 @@ interface CachedGeminiQuote {
   rawText: string;
   modelUsed: string;
   sources: Array<{ title: string; url: string }>;
+  searchGrounded: boolean;
 }
 
 const geminiQuoteCache = new Map<string, CachedGeminiQuote>();
+const geminiModelCooldowns = new Map<string, number>();
+
+async function withTimeoutSignal<T>(
+  timeoutMs: number,
+  task: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(`TIMEOUT_${timeoutMs}MS`));
+      }, timeoutMs);
+    });
+    return await Promise.race([task(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 async function callGeminiMarketQuote(
   systemInstruction: string,
-  userPrompt: string
+  userPrompt: string,
+  options?: { preferSearch?: boolean }
 ): Promise<{
   rawText: string;
   modelUsed: string;
   sources: Array<{ title: string; url: string }>;
+  searchGrounded: boolean;
 }> {
   const ai = getGeminiClient();
   if (!ai) {
     throw new Error('No se encontró GEMINI_API_KEY configurada en el servidor.');
   }
 
+  const preferSearch = Boolean(options?.preferSearch);
   const cacheKey = crypto
     .createHash('sha256')
-    .update(`${systemInstruction}::${userPrompt}`)
+    .update(`${preferSearch ? 'search' : 'std'}::${systemInstruction}::${userPrompt}`)
     .digest('hex');
   const cached = geminiQuoteCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -559,71 +611,141 @@ async function callGeminiMarketQuote(
       rawText: cached.rawText,
       modelUsed: cached.modelUsed,
       sources: cached.sources,
+      searchGrounded: cached.searchGrounded,
     };
   }
 
   const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
 
-  const attempts: Array<{
+  type GeminiAttempt = {
     model: string;
     useSearch: boolean;
+    useUrlContext?: boolean;
     thinkingLevel?: ThinkingLevel;
     delayBeforeMs: number;
+    timeoutMs: number;
     useVertexAi?: boolean;
-  }> = [
-    {
-      model: 'gemini-4-hydrogen',
-      useSearch: true,
-      thinkingLevel: ThinkingLevel.LOW,
-      delayBeforeMs: 0,
-    },
-    {
-      model: 'gemini-4-hydrogen',
-      useSearch: false,
-      thinkingLevel: ThinkingLevel.LOW,
-      delayBeforeMs: 900,
-    },
-    {
-      model: 'gemini-3.1-flash-lite',
-      useSearch: false,
-      thinkingLevel: ThinkingLevel.MINIMAL,
-      delayBeforeMs: 900,
-    },
-    {
-      model: 'gemini-2.5-flash',
-      useSearch: true,
-      delayBeforeMs: 900,
-    },
-    {
-      model: 'gemini-2.5-flash',
-      useSearch: false,
-      delayBeforeMs: 900,
-    },
-  ];
+  };
+
+  const attempts: GeminiAttempt[] = preferSearch
+    ? [
+        {
+          model: 'gemini-4-hydrogen',
+          useSearch: true,
+          delayBeforeMs: 0,
+          timeoutMs: 18_000,
+        },
+        {
+          model: 'gemini-3.1-flash-lite',
+          useSearch: true,
+          delayBeforeMs: 150,
+          timeoutMs: 15_000,
+        },
+        {
+          model: 'gemini-2.5-flash',
+          useSearch: true,
+          delayBeforeMs: 150,
+          timeoutMs: 14_000,
+        },
+        {
+          model: 'gemini-4-hydrogen',
+          useSearch: false,
+          thinkingLevel: ThinkingLevel.LOW,
+          delayBeforeMs: 150,
+          timeoutMs: 12_000,
+        },
+        {
+          model: 'gemini-3.1-flash-lite',
+          useSearch: false,
+          thinkingLevel: ThinkingLevel.MINIMAL,
+          delayBeforeMs: 150,
+          timeoutMs: 10_000,
+        },
+        {
+          model: 'gemini-2.5-flash',
+          useSearch: false,
+          delayBeforeMs: 150,
+          timeoutMs: 10_000,
+        },
+      ]
+    : [
+        {
+          model: 'gemini-4-hydrogen',
+          useSearch: true,
+          delayBeforeMs: 0,
+          timeoutMs: 16_000,
+        },
+        {
+          model: 'gemini-4-hydrogen',
+          useSearch: false,
+          thinkingLevel: ThinkingLevel.LOW,
+          delayBeforeMs: 200,
+          timeoutMs: 12_000,
+        },
+        {
+          model: 'gemini-3.1-flash-lite',
+          useSearch: true,
+          delayBeforeMs: 150,
+          timeoutMs: 13_000,
+        },
+        {
+          model: 'gemini-3.1-flash-lite',
+          useSearch: false,
+          thinkingLevel: ThinkingLevel.MINIMAL,
+          delayBeforeMs: 150,
+          timeoutMs: 11_000,
+        },
+        {
+          model: 'gemini-2.5-flash',
+          useSearch: false,
+          delayBeforeMs: 150,
+          timeoutMs: 11_000,
+        },
+      ];
+
+  const hasAvailableNonVertexAttempt = attempts.some(
+    (a) => (geminiModelCooldowns.get(a.model) || 0) <= Date.now()
+  );
+  if (!hasAvailableNonVertexAttempt) {
+    geminiModelCooldowns.clear();
+  }
 
   if (apiKey.startsWith('AQ.')) {
-    attempts.push(
-      {
-        model: 'gemini-2.5-flash',
-        useSearch: true,
-        delayBeforeMs: 300,
-        useVertexAi: true,
-      },
-      {
-        model: 'gemini-2.5-flash',
-        useSearch: false,
-        delayBeforeMs: 500,
-        useVertexAi: true,
-      }
-    );
+    attempts.push({
+      model: 'gemini-2.5-flash',
+      useSearch: false,
+      delayBeforeMs: 150,
+      timeoutMs: 11_000,
+      useVertexAi: true,
+    });
   }
 
   let lastError: unknown = null;
+  let sawApiKeyInvalid = false;
+  type GroundedProseFallback = {
+    rawText: string;
+    sources: Array<{ title: string; url: string }>;
+  };
+  const groundedHolder: { fallback: GroundedProseFallback | null } = { fallback: null };
   const overloadedModels = new Set<string>();
+  const startedAt = Date.now();
+  const TOTAL_BUDGET_MS = 40_000;
 
   for (const attempt of attempts) {
-    if (overloadedModels.has(attempt.model)) {
+    if (attempt.useVertexAi && !sawApiKeyInvalid) {
       continue;
+    }
+    if (!attempt.useVertexAi && sawApiKeyInvalid) {
+      continue;
+    }
+    const cooldownUntil = geminiModelCooldowns.get(attempt.model) || 0;
+    if (!attempt.useVertexAi && (overloadedModels.has(attempt.model) || cooldownUntil > Date.now())) {
+      continue;
+    }
+    const elapsed = Date.now() - startedAt;
+    const remainingBudget = TOTAL_BUDGET_MS - elapsed;
+    if (remainingBudget < 3500) {
+      break;
     }
     if (attempt.delayBeforeMs > 0) {
       await sleep(attempt.delayBeforeMs);
@@ -632,29 +754,56 @@ async function callGeminiMarketQuote(
     const client = attempt.useVertexAi ? getGeminiClient(true) : ai;
     if (!client) continue;
 
-    try {
-      const response = await client.models.generateContent({
-        model: attempt.model,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          ...(attempt.thinkingLevel
-            ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel } }
-            : {}),
-          ...(attempt.useSearch
-            ? { tools: [{ googleSearch: {} }] }
-            : { responseMimeType: 'application/json' }),
-        },
-      });
+    const effectiveTimeout = Math.min(attempt.timeoutMs, Math.max(4000, remainingBudget));
+    const activeGroundedFallback = groundedHolder.fallback;
 
-      const rawText = response.text;
+    const effectiveSystemInstruction =
+      !attempt.useSearch && activeGroundedFallback
+        ? `${systemInstruction}\n\n[NOTA: Convierte la información verificada de búsqueda web que te entrega el usuario exactamente al objeto JSON solicitado, conservando precios, tiempos de envío y URLs reales encontradas.]`
+        : !attempt.useSearch
+          ? `${systemInstruction}\n\n[NOTA: La búsqueda web en vivo no está disponible en este intento. Devuelve ÚNICAMENTE el objeto JSON válido solicitado usando referencias realistas de mercado y deja "searchUrl": "" si no conoces la URL exacta de la publicación.]`
+          : systemInstruction;
+
+    const effectiveUserPrompt =
+      !attempt.useSearch && activeGroundedFallback
+        ? `${userPrompt}\n\nResultados reales encontrados en búsqueda web:\n${activeGroundedFallback.rawText.slice(0, 6000)}\n\nFuentes:\n${activeGroundedFallback.sources.map((s) => `- ${s.title}: ${s.url}`).join('\n')}`
+        : userPrompt;
+
+    try {
+      const toolsConfig = attempt.useSearch
+        ? [{ googleSearch: {} }]
+        : undefined;
+
+      const response = await withTimeoutSignal(effectiveTimeout, (signal) =>
+        client.models.generateContent({
+          model: attempt.model,
+          contents: effectiveUserPrompt,
+          config: {
+            systemInstruction: effectiveSystemInstruction,
+            abortSignal: signal,
+            ...(!attempt.useSearch && attempt.thinkingLevel
+              ? { thinkingConfig: { thinkingLevel: attempt.thinkingLevel } }
+              : {}),
+            ...(toolsConfig
+              ? { tools: toolsConfig }
+              : { responseMimeType: 'application/json' }),
+          },
+        })
+      );
+
+      const partsText = (response.candidates?.[0]?.content?.parts || [])
+        .filter((p) => typeof p?.text === 'string' && !p?.thought)
+        .map((p) => p.text)
+        .join('')
+        .trim();
+      const rawText = (response.text || partsText || '').trim();
       if (!rawText) {
-        throw new Error('Gemini no devolvió respuesta. Intenta detallar un poco más el modelo o servicio.');
+        throw new Error('EMPTY_RESPONSE: Gemini no devolvió respuesta. Intenta detallar un poco más el modelo o servicio.');
       }
 
       const groundingChunks =
         response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      const sources = groundingChunks
+      const extractedSources = groundingChunks
         .map((chunk: { web?: { uri?: string; title?: string } }) => {
           if (chunk.web?.uri) {
             return {
@@ -666,26 +815,67 @@ async function callGeminiMarketQuote(
         })
         .filter((s): s is { title: string; url: string } => s !== null);
 
+      try {
+        extractJsonFromText(rawText);
+      } catch (jsonErr) {
+        if (attempt.useSearch && rawText.length > 40) {
+          groundedHolder.fallback = {
+            rawText,
+            sources: extractedSources,
+          };
+        }
+        throw jsonErr;
+      }
+
+      const usedGroundedFallback = !attempt.useSearch && groundedHolder.fallback !== null;
+      const finalSources =
+        extractedSources.length > 0
+          ? extractedSources
+          : usedGroundedFallback && groundedHolder.fallback
+            ? groundedHolder.fallback.sources
+            : [];
+      const finalSearchGrounded = attempt.useSearch || usedGroundedFallback;
+
       geminiQuoteCache.set(cacheKey, {
         expiresAt: Date.now() + 10 * 60 * 1000,
         rawText,
         modelUsed: attempt.model,
-        sources,
+        sources: finalSources,
+        searchGrounded: finalSearchGrounded,
       });
 
-      return { rawText, modelUsed: attempt.model, sources };
+      return {
+        rawText,
+        modelUsed: attempt.model,
+        sources: finalSources,
+        searchGrounded: finalSearchGrounded,
+      };
     } catch (err) {
-      lastError = err;
       const rawMsg = err instanceof Error ? err.message : String(err);
       const lowerMsg = rawMsg.toLowerCase();
+
+      if (attempt.useVertexAi && (rawMsg.includes('SERVICE_DISABLED') || lowerMsg.includes('aiplatform.googleapis.com'))) {
+        throw new Error(
+          'API_KEY_INVALID: La clave de Gemini configurada no es válida para la API estándar ni tiene habilitada la API de Vertex AI en el proyecto. Verifica o selecciona tu clave de Gemini en Settings > Secrets.'
+        );
+      }
+
+      lastError = err;
       const isApiKeyInvalid = rawMsg.includes('API_KEY_INVALID') || lowerMsg.includes('api key not valid');
-      const canTryVertexFallback = apiKey.startsWith('AQ.') && !attempt.useVertexAi;
+      if (isApiKeyInvalid && !attempt.useVertexAi) {
+        sawApiKeyInvalid = true;
+      }
+      const canTryVertexFallback = apiKey.startsWith('AQ.') && !attempt.useVertexAi && isApiKeyInvalid;
+      const isTimeout = rawMsg.startsWith('TIMEOUT_') || lowerMsg.includes('abort');
+      const isInvalidJson = rawMsg.includes('formato JSON válido');
+      const isEmptyResponse = rawMsg.includes('EMPTY_RESPONSE') || rawMsg.includes('no devolvió respuesta');
       const isOverloaded =
         rawMsg.includes('503') ||
         rawMsg.includes('UNAVAILABLE') ||
         lowerMsg.includes('high demand');
       if (isOverloaded) {
         overloadedModels.add(attempt.model);
+        geminiModelCooldowns.set(attempt.model, Date.now() + 90_000);
       }
       const isModelUnavailable =
         rawMsg.includes('NOT_FOUND') ||
@@ -695,6 +885,9 @@ async function callGeminiMarketQuote(
       const isTransientOrToolFallback =
         (!isApiKeyInvalid || canTryVertexFallback) &&
         (attempt.useSearch ||
+          isTimeout ||
+          isInvalidJson ||
+          isEmptyResponse ||
           canTryVertexFallback ||
           isQuotaOrRateLimitError(err) ||
           isOverloaded ||
@@ -702,10 +895,12 @@ async function callGeminiMarketQuote(
       if (!isTransientOrToolFallback) {
         throw err;
       }
-      console.log(
-        `Gemini fallback from ${attempt.model} (search=${attempt.useSearch}, vertex=${Boolean(attempt.useVertexAi)}) to next model.`
-      );
     }
+  }
+
+  const lastMsg = lastError instanceof Error ? lastError.message : '';
+  if (lastMsg.startsWith('TIMEOUT_') || lastMsg.toLowerCase().includes('abort')) {
+    throw new Error('TIMEOUT_AI: La consulta de IA tardó demasiado en responder.');
   }
 
   throw lastError instanceof Error
@@ -1623,7 +1818,7 @@ REGLAS CRÍTICAS:
         .slice(0, 500);
       friendlyMessage = isDesktopOrLocal
         ? `La clave de IA configurada en .env no es válida o no tiene permisos activos. Puedes cambiar de motor o clave (Gemini, Groq gratis, OpenAI, OpenRouter, Claude, DeepSeek u Ollama) ejecutando windows\\Configurar-API-IA.bat y reiniciando el programa. Detalle: ${cleanDetail}`
-        : `La clave de IA configurada en el servidor no es válida o no tiene permisos activos. Verifica tus variables de entorno. Detalle: ${cleanDetail}`;
+        : `La clave de Gemini configurada en el servidor no es válida o no tiene permisos activos. Verifica o selecciona tu clave de Gemini en Settings > Secrets.`;
       console.warn('AI auth warning in /api/ai/market-quote:', cleanDetail);
     } else if (isQuotaOrRateLimitError(err)) {
       status = 429;
@@ -1640,6 +1835,502 @@ REGLAS CRÍTICAS:
       console.warn('Gemini model 404 in /api/ai/market-quote:', rawMessage);
     } else {
       console.error('Error in /api/ai/market-quote:', err);
+    }
+
+    res.status(status).json({ error: friendlyMessage });
+  }
+});
+
+// -------------------------------------------------------------------
+// AI ONLINE PARTS FINDER (SUPPLIERS, COST, DELIVERY SPEED & COMPATIBILITY)
+// -------------------------------------------------------------------
+interface PartsSearchRequest {
+  device?: string;
+  partType?: string;
+  partQuery?: string;
+  qualityPreference?: string;
+  urgency?: string;
+  region?: string;
+  city?: string;
+  currency?: string;
+  workshopName?: string;
+  provider?: 'auto' | AIProviderId;
+}
+
+function sanitizeHttpUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+async function resolveVertexGroundingUrl(rawUrl: string): Promise<string> {
+  const safe = sanitizeHttpUrl(rawUrl);
+  if (!safe) return '';
+  try {
+    const parsed = new URL(safe);
+    if (parsed.hostname !== 'vertexaisearch.cloud.google.com') {
+      return safe;
+    }
+    const res = await fetch(safe, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(2500),
+    });
+    const loc = res.headers.get('location');
+    if (loc) {
+      const resolved = sanitizeHttpUrl(loc);
+      if (resolved) return resolved;
+    }
+  } catch {
+    // keep sanitized URL if redirect resolution times out
+  }
+  return safe;
+}
+
+function isDirectProductUrl(rawUrl: string): boolean {
+  const safe = sanitizeHttpUrl(rawUrl);
+  if (!safe) return false;
+  try {
+    const u = new URL(safe);
+    const host = u.hostname.toLowerCase();
+    const full = safe.toLowerCase();
+    const pathLower = u.pathname.toLowerCase();
+
+    if (host === 'vertexaisearch.cloud.google.com') return false;
+    if (
+      host.startsWith('listado.mercadolibre.') ||
+      full.includes('searchtext=') ||
+      u.searchParams.has('q') ||
+      u.searchParams.has('k') ||
+      u.searchParams.has('s') ||
+      pathLower === '/' ||
+      pathLower === '/s' ||
+      pathLower.startsWith('/s/') ||
+      pathLower.includes('/search') ||
+      pathLower.includes('/wholesale')
+    ) {
+      return false;
+    }
+
+    if (
+      host.includes('mercadolibre.') &&
+      (host.startsWith('articulo.') ||
+        host.startsWith('www.mercadolibre.') ||
+        /\/ml[a-z]-\d+/i.test(full) ||
+        /\/p\/ml[a-z0-9]+/i.test(full))
+    ) {
+      return /\/ml[a-z]-?\d+/i.test(full) || /\/p\/ml[a-z0-9]+/i.test(full) || host.startsWith('articulo.');
+    }
+    if (host.includes('amazon.') && (/\/dp\/[a-z0-9]{8,}/i.test(pathLower) || /\/gp\/product\/[a-z0-9]{8,}/i.test(pathLower))) {
+      return true;
+    }
+    if (host.includes('aliexpress.') && pathLower.includes('/item/')) {
+      return true;
+    }
+    return (
+      pathLower.includes('/producto/') ||
+      pathLower.includes('/productos/') ||
+      pathLower.includes('/product/') ||
+      pathLower.includes('/products/') ||
+      pathLower.endsWith('.html') ||
+      (pathLower.split('/').filter(Boolean).length >= 2 && !host.includes('google.'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildModelSearchFallbackUrl(storeName: string, searchTerm: string): string {
+  const q = encodeURIComponent(searchTerm.trim());
+  const lower = storeName.toLowerCase();
+  if (lower.includes('amazon')) {
+    return `https://www.amazon.com.mx/s?k=${q}`;
+  }
+  if (lower.includes('ali')) {
+    return `https://es.aliexpress.com/wholesale?SearchText=${q}`;
+  }
+  const slug = encodeURIComponent(searchTerm.trim().replace(/\s+/g, '-'));
+  return `https://listado.mercadolibre.com.mx/${slug}`;
+}
+
+app.post('/api/ai/parts-search', requireAdmin, async (req, res) => {
+  const body = (req.body || {}) as PartsSearchRequest;
+  const device = typeof body.device === 'string' ? body.device.trim().slice(0, 140) : '';
+  const partType = typeof body.partType === 'string' ? body.partType.trim().slice(0, 80) : 'general';
+  const partQuery = typeof body.partQuery === 'string' ? body.partQuery.trim().slice(0, 220) : '';
+  const qualityPreference =
+    typeof body.qualityPreference === 'string' && body.qualityPreference.trim()
+      ? body.qualityPreference.trim().slice(0, 80)
+      : 'Cualquiera (priorizar mejor relación calidad/rapidez)';
+  const urgency =
+    typeof body.urgency === 'string' && body.urgency.trim()
+      ? body.urgency.trim().slice(0, 60)
+      : 'Lo más rápido posible';
+  const region =
+    typeof body.region === 'string' && body.region.trim()
+      ? body.region.trim().slice(0, 100)
+      : 'México / Latinoamérica';
+  const city = typeof body.city === 'string' ? body.city.trim().slice(0, 100) : '';
+  const currency =
+    typeof body.currency === 'string' && body.currency.trim()
+      ? body.currency.trim().slice(0, 30)
+      : 'MXN ($)';
+  const workshopName =
+    typeof body.workshopName === 'string' && body.workshopName.trim()
+      ? body.workshopName.trim().slice(0, 100)
+      : 'Teknovant Labs';
+  const requestedProvider = body.provider || 'auto';
+
+  if (!device && !partQuery) {
+    res.status(400).json({
+      error: 'Indica al menos el modelo del equipo o el nombre de la refacción a buscar.',
+    });
+    return;
+  }
+
+  const available = getAvailableAIProviders();
+  if (available.length === 0) {
+    res.status(503).json({
+      error:
+        'No hay ninguna API de IA configurada en .env (puedes usar Gemini, Groq gratis, OpenAI, OpenRouter, Claude, DeepSeek u Ollama/Custom con windows\\Configurar-API-IA.bat).',
+    });
+    return;
+  }
+
+  let providerChain: AIProviderId[] = [];
+  if (requestedProvider === 'auto') {
+    const preferred = getDefaultAIProvider();
+    providerChain =
+      preferred !== 'none'
+        ? [preferred, ...available.filter((p) => p !== preferred)]
+        : available;
+  } else {
+    if (!available.includes(requestedProvider)) {
+      res.status(503).json({
+        error: `El proveedor de IA "${requestedProvider}" no tiene su clave/URL configurada en .env.`,
+      });
+      return;
+    }
+    providerChain = [requestedProvider];
+  }
+
+  const currentYear = new Date().getFullYear();
+  const locationLabel = city ? `${city}, ${region}` : region;
+  const exactSearchPhrase = [partType, device, partQuery].filter(Boolean).join(' ').trim();
+
+  const systemInstruction = `Eres un especialista en compras reales de refacciones electrónicas para el taller "${workshopName}" (${currentYear}).
+
+OBJETIVO CRÍTICO — PRECIOS REALES, TIEMPOS REALES Y LINKS DIRECTOS AL ARTÍCULO:
+1) Usa Google Search para encontrar PUBLICACIONES INDIVIDUALES REALES en línea para "${exactSearchPhrase}" con envío a "${locationLabel}" (ej. publicaciones específicas en Mercado Libre México Full con MLM-..., Amazon México con /dp/..., AliExpress /item/..., o tiendas reales de refacciones en México como FixCell, Repuestos Celular, Steren, Celcom, Cyberpuerta).
+2) PRECIO EXACTO OBSERVADO: NO inventes ni infles precios aproximados por encima de lo que muestra la publicación real. Copia exactamente el precio de la pieza y costo de envío visibles en la publicación encontrada en ${currency} (si dice Envío Gratis / Full, pon shippingCost: 0 y totalCost igual al precio real del artículo).
+3) LINK EXACTO DEL ARTÍCULO: En "searchUrl" coloca ÚNICAMENTE la URL REAL Y DIRECTA de la publicación o artículo encontrado en la búsqueda web (ej: https://articulo.mercadolibre.com.mx/MLM-... o https://www.amazon.com.mx/.../dp/...). NO inventes URLs ni IDs falsos. Si en una opción concreta solo encontraste datos generales sin URL directa al producto, deja "searchUrl": "" para esa opción en lugar de inventar un link falso.
+4) TIEMPO DE ENTREGA REAL: Indica los días reales observados (ej. "Llega mañana / 24h con Envío Full", "2 - 3 días con Prime", "10 - 15 días importación").
+5) COMPATIBILIDAD EXACTA: Indica submodelos (4G vs 5G, SM-AxxxE/B, con marco vs sin marco, conector de flex) que el técnico debe confirmar antes de pedir.
+
+Responde ÚNICAMENTE con un objeto JSON válido (sin markdown ni texto fuera del JSON) con esta estructura exacta:
+{
+  "partTitle": "Nombre técnico exacto de la refacción para ${device || partQuery}",
+  "deviceNormalized": "Marca, modelo comercial exacto y variantes",
+  "regionUsed": "${locationLabel}",
+  "currencyLabel": "${currency}",
+  "marketOverview": "Resumen breve (2-3 líneas) con el rango real encontrado en publicaciones activas.",
+  "fastestRecommendation": {
+    "supplierName": "Tienda o publicación más rápida de la lista",
+    "listingTitle": "Título exacto de la publicación recomendada",
+    "deliveryEstimate": "Ej: Llega mañana / 24 - 48 horas (Envío Full)",
+    "estimatedTotalCost": 0,
+    "reason": "Por qué esta publicación específica llega más rápido y coincide exactamente",
+    "actionTip": "Consejo práctico (corte de horario Full/Prime, pedir versión con marco, verificar flex)"
+  },
+  "compatibilitySummary": {
+    "status": "compatible | verificar_version | riesgo",
+    "confidenceLabel": "Nivel de compatibilidad con ${device || partQuery}",
+    "subModelsToCheck": [
+      "Submodelo exacto o versión a verificar"
+    ],
+    "technicalNotes": [
+      "Nota técnica de compatibilidad"
+    ]
+  },
+  "suppliers": [
+    {
+      "storeName": "Nombre real de la tienda o plataforma",
+      "storeType": "Marketplace Full | Marketplace Prime | Tienda Especializada | Importación Directa",
+      "listingTitle": "Título real de la publicación encontrada",
+      "qualityGrade": "Original / Service Pack | OLED / AMOLED | Incell / Genérica | OEM",
+      "partCost": 0,
+      "shippingCost": 0,
+      "totalCost": 0,
+      "deliveryDaysMin": 1,
+      "deliveryDaysMax": 2,
+      "deliveryTimeLabel": "Tiempo real indicado en la publicación",
+      "speedTier": "mismo_dia | express_24_48h | rapido_3_5d | importacion",
+      "compatibilityStatus": "compatible | verificar_version | riesgo",
+      "compatibilityNote": "Detalle de compatibilidad para ${device || partQuery}",
+      "searchUrl": "URL exacta del artículo encontrada en la búsqueda (o vacío si no hubo URL directa)",
+      "highlights": [
+        "Dato clave real de la publicación"
+      ]
+    }
+  ],
+  "localAlternativesTip": "Dónde buscar físicamente hoy mismo en ${locationLabel} si urge para el mismo día.",
+  "buyingWarnings": [
+    "Advertencia importante antes de comprar o instalar"
+  ]
+}`;
+
+  const promptParts = [
+    device ? `Equipo / Modelo exacto: ${device}` : '',
+    `Tipo de refacción: ${partType}`,
+    partQuery ? `Detalle o código de pieza: ${partQuery}` : '',
+    `Calidad buscada: ${qualityPreference}`,
+    `Urgencia: ${urgency}`,
+    `Enviar a: ${locationLabel}`,
+    `Moneda: ${currency}`,
+    `Busca publicaciones activas reales en Google para "${exactSearchPhrase}", verifica el precio exacto publicado, el tiempo real de envío a ${locationLabel}, la URL directa del artículo encontrado y la compatibilidad exacta. Devuelve únicamente el JSON.`,
+  ].filter(Boolean);
+
+  try {
+    let rawText = '';
+    let modelUsed = '';
+    let providerUsed: AIProviderId = providerChain[0];
+    let rawSources: Array<{ title: string; url: string }> = [];
+    let searchGrounded = false;
+    let chainError: unknown = null;
+
+    for (const candidateProvider of providerChain) {
+      try {
+        const result = await callProviderMarketQuote(
+          candidateProvider,
+          systemInstruction,
+          promptParts.join('\n'),
+          { preferSearch: true }
+        );
+        rawText = result.rawText;
+        modelUsed = result.modelUsed;
+        rawSources = result.sources;
+        searchGrounded = Boolean(result.searchGrounded);
+        providerUsed = candidateProvider;
+        chainError = null;
+        break;
+      } catch (providerErr) {
+        chainError = providerErr;
+      }
+    }
+
+    if (chainError || !rawText) {
+      throw chainError instanceof Error
+        ? chainError
+        : new Error('No se pudo obtener respuesta de ningún proveedor de IA configurado.');
+    }
+
+    // Resolve Vertex AI search grounding redirects into direct destination product URLs
+    const resolvedSourcesRaw = await Promise.all(
+      rawSources.slice(0, 12).map(async (src) => {
+        const resolvedUrl = await resolveVertexGroundingUrl(src.url);
+        if (!resolvedUrl) return null;
+        return {
+          title: src.title || resolvedUrl,
+          url: resolvedUrl,
+          isDirectProduct: isDirectProductUrl(resolvedUrl),
+        };
+      })
+    );
+    const seenUrls = new Set<string>();
+    const sources = resolvedSourcesRaw.filter(
+      (s): s is { title: string; url: string; isDirectProduct: boolean } => {
+        if (!s || seenUrls.has(s.url)) return false;
+        seenUrls.add(s.url);
+        return true;
+      }
+    );
+
+    const toNum = (val: unknown, fallback = 0): number => {
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+      if (typeof val === 'string') {
+        const cleaned = val.replace(/[^0-9.\-]/g, '');
+        const parsedNum = Number(cleaned);
+        if (Number.isFinite(parsedNum)) return parsedNum;
+      }
+      return fallback;
+    };
+
+    let rawParsed = extractJsonFromText(rawText) as unknown;
+    if (Array.isArray(rawParsed)) {
+      rawParsed = rawParsed[0] ?? {};
+    }
+    let parsed: Record<string, unknown> =
+      rawParsed && typeof rawParsed === 'object' ? (rawParsed as Record<string, unknown>) : {};
+    if (parsed.partsAnalysis && typeof parsed.partsAnalysis === 'object' && !Array.isArray(parsed.partsAnalysis)) {
+      parsed = parsed.partsAnalysis as Record<string, unknown>;
+    }
+    if (typeof parsed.partTitle !== 'string' || !parsed.partTitle.trim()) {
+      parsed.partTitle = partQuery || device || 'Refacción buscada';
+    }
+    parsed.searchGrounded = searchGrounded;
+
+    const usedSourceUrls = new Set<string>();
+    const matchGroundedSourceForStore = (storeName: string, listingTitle: string): string => {
+      const storeTokens = storeName
+        .toLowerCase()
+        .replace(/full|prime|choice|marketplace|oficial/gi, '')
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3);
+      const titleTokens = listingTitle
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((t) => t.length >= 3);
+
+      // First pass: direct product URL matching store domain/name
+      for (const src of sources) {
+        if (usedSourceUrls.has(src.url) || !src.isDirectProduct) continue;
+        const haystack = `${src.url} ${src.title}`.toLowerCase();
+        if (storeTokens.some((tok) => haystack.includes(tok))) {
+          usedSourceUrls.add(src.url);
+          return src.url;
+        }
+      }
+      // Second pass: direct product URL matching listing keywords
+      for (const src of sources) {
+        if (usedSourceUrls.has(src.url) || !src.isDirectProduct) continue;
+        const haystack = `${src.url} ${src.title}`.toLowerCase();
+        const matchCount = titleTokens.filter((tok) => haystack.includes(tok)).length;
+        if (matchCount >= 2) {
+          usedSourceUrls.add(src.url);
+          return src.url;
+        }
+      }
+      return '';
+    };
+
+    if (Array.isArray(parsed.suppliers)) {
+      const mappedSuppliers = await Promise.all(
+        parsed.suppliers
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map(async (sup) => {
+            const storeName = typeof sup.storeName === 'string' ? sup.storeName : 'Tienda Online';
+            const listingTitle = typeof sup.listingTitle === 'string' ? sup.listingTitle : exactSearchPhrase;
+            const partCost = toNum(sup.partCost, 0);
+            const shippingCost = toNum(sup.shippingCost, 0);
+            const totalCost = toNum(sup.totalCost, partCost + shippingCost);
+
+            let candidateUrl = await resolveVertexGroundingUrl(
+              typeof sup.searchUrl === 'string' ? sup.searchUrl : ''
+            );
+
+            // Prevent hallucinated direct product URLs when offline fallback ran
+            if (!searchGrounded && isDirectProductUrl(candidateUrl)) {
+              candidateUrl = '';
+            }
+
+            // Upgrade non-direct or empty URLs with a verified direct product URL from Google Search groundingChunks
+            if (searchGrounded && !isDirectProductUrl(candidateUrl)) {
+              const matchedDirect = matchGroundedSourceForStore(storeName, listingTitle);
+              if (matchedDirect) {
+                candidateUrl = matchedDirect;
+              }
+            }
+
+            let isExactProduct = isDirectProductUrl(candidateUrl);
+            if (!candidateUrl || (!isExactProduct && !searchGrounded)) {
+              candidateUrl = buildModelSearchFallbackUrl(storeName, `${device} ${partQuery || partType}`);
+              isExactProduct = false;
+            }
+
+            return {
+              ...sup,
+              partCost,
+              shippingCost,
+              totalCost,
+              deliveryDaysMin: toNum(sup.deliveryDaysMin, 1),
+              deliveryDaysMax: toNum(sup.deliveryDaysMax, 3),
+              searchUrl: sanitizeHttpUrl(candidateUrl),
+              isExactProductUrl: isExactProduct,
+              priceVerified: Boolean(searchGrounded && (isExactProduct || sources.length > 0)),
+            };
+          })
+      );
+      parsed.suppliers = mappedSuppliers;
+    } else {
+      parsed.suppliers = [];
+    }
+
+    if (parsed.fastestRecommendation && typeof parsed.fastestRecommendation === 'object') {
+      const fastest = parsed.fastestRecommendation as Record<string, unknown>;
+      fastest.estimatedTotalCost = toNum(fastest.estimatedTotalCost, 0);
+      const suppliersList = parsed.suppliers as Array<Record<string, unknown>>;
+      if (suppliersList.length > 0) {
+        const matchedFastest =
+          suppliersList.find((s) =>
+            String(s.storeName || '').toLowerCase().includes(String(fastest.supplierName || '').toLowerCase())
+          ) || suppliersList[0];
+        if (matchedFastest && typeof matchedFastest.totalCost === 'number' && matchedFastest.totalCost > 0) {
+          fastest.estimatedTotalCost = matchedFastest.totalCost;
+        }
+      }
+    }
+
+    res.json({
+      partsAnalysis: parsed,
+      sources,
+      searchGrounded,
+      providerUsed,
+      modelUsed,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err: unknown) {
+    const rawMessage = err instanceof Error ? err.message : 'Error consultando el buscador de refacciones IA.';
+
+    let status = 500;
+    let friendlyMessage = rawMessage;
+
+    if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('API key not valid') || rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('401') || rawMessage.includes('403')) {
+      status = 403;
+      const isDesktopOrLocal = Boolean(process.env.TEKNOVANT_DATA_DIR || process.env.TEKNOVANT_ENV_PATH);
+      const cleanDetail = rawMessage
+        .replace(/AIza[0-9A-Za-z_\-]+/g, '[KEY]')
+        .replace(/AQ\.[0-9A-Za-z_\-\.]+/g, '[KEY]')
+        .replace(/sk-[0-9A-Za-z_\-]+/g, '[KEY]')
+        .replace(/gsk_[0-9A-Za-z_\-]+/g, '[KEY]')
+        .slice(0, 500);
+      friendlyMessage = isDesktopOrLocal
+        ? `La clave de IA configurada en .env no es válida o no tiene permisos activos. Puedes cambiar de motor o clave ejecutando windows\\Configurar-API-IA.bat y reiniciando el programa. Detalle: ${cleanDetail}`
+        : `La clave de Gemini configurada en el servidor no es válida o no tiene permisos activos. Verifica o selecciona tu clave de Gemini en Settings > Secrets.`;
+      console.warn('AI auth warning in /api/ai/parts-search:', cleanDetail);
+    } else if (rawMessage.includes('TIMEOUT_AI') || rawMessage.startsWith('TIMEOUT_')) {
+      status = 504;
+      friendlyMessage =
+        'La búsqueda web de refacciones tardó más de lo normal en responder. Intenta de nuevo o especifica un modelo más concreto.';
+      console.warn('AI timeout in /api/ai/parts-search:', rawMessage);
+    } else if (isQuotaOrRateLimitError(err)) {
+      status = 429;
+      friendlyMessage =
+        'Se alcanzó temporalmente el límite de cuota gratuita de Gemini. Espera unos 30-60 segundos e intenta de nuevo.';
+      console.warn('Gemini rate-limit (429) in /api/ai/parts-search:', rawMessage);
+    } else if (rawMessage.includes('503') || rawMessage.includes('UNAVAILABLE') || rawMessage.toLowerCase().includes('high demand')) {
+      status = 503;
+      friendlyMessage = 'Los modelos de IA están con alta demanda temporal. Espera unos segundos e intenta nuevamente.';
+      console.warn('Gemini temporary 503 in /api/ai/parts-search');
+    } else if (rawMessage.includes('NOT_FOUND') || rawMessage.includes('404')) {
+      status = 404;
+      friendlyMessage = 'El modelo de IA solicitado no está disponible en este momento.';
+      console.warn('Gemini model 404 in /api/ai/parts-search:', rawMessage);
+    } else if (rawMessage.includes('EMPTY_RESPONSE') || rawMessage.includes('no devolvió respuesta')) {
+      status = 503;
+      friendlyMessage =
+        'El modelo de IA no devolvió respuesta en este intento. Intenta nuevamente o especifica un poco más el modelo.';
+      console.warn('Gemini empty response in /api/ai/parts-search');
+    } else {
+      console.error('Error in /api/ai/parts-search:', err);
     }
 
     res.status(status).json({ error: friendlyMessage });

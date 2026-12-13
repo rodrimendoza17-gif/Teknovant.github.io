@@ -888,12 +888,40 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-zinc-400 mb-1">Garantía (Días):</label>
+                  <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                    <label className="text-zinc-400">Garantía Acordada (Días):</label>
+                    <div className="flex flex-wrap items-center gap-1">
+                      {[
+                        { days: 0, text: '0d Sin' },
+                        { days: 15, text: '15d Incell' },
+                        { days: 30, text: '30d OLED' },
+                        { days: 60, text: '60d' },
+                        { days: 90, text: '90d' },
+                      ].map((preset) => (
+                        <button
+                          key={preset.days}
+                          type="button"
+                          onClick={() => setWarrantyDays(preset.days)}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border transition cursor-pointer ${
+                            warrantyDays === preset.days
+                              ? preset.days === 0
+                                ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                                : preset.days === 30
+                                ? 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                                : 'bg-cyan-500/20 border-cyan-400 text-cyan-200'
+                              : 'bg-zinc-900 border-zinc-700 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {preset.text}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <input
                     type="number"
                     min="0"
                     value={warrantyDays}
-                    onChange={(e) => setWarrantyDays(Number(e.target.value))}
+                    onChange={(e) => setWarrantyDays(Math.max(0, Number(e.target.value) || 0))}
                     className="w-full rounded-xl border border-cyan-500/20 bg-[#091024] px-3 py-2 text-white outline-none"
                   />
                 </div>
