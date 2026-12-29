@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   ShoppingBag,
   Search,
@@ -24,7 +24,10 @@ import {
   Calendar,
   Clock,
   Send,
-  Landmark
+  Landmark,
+  Volume2,
+  VolumeX,
+  Smartphone
 } from 'lucide-react';
 import {
   MerchandiseItem,
@@ -32,18 +35,33 @@ import {
   POSPaymentMethod,
   WorkshopSettings,
   MerchandiseCategory,
-  ClientProfile
+  ClientProfile,
+  RepairOrder
 } from '../types/workshop';
 import { openWhatsApp } from '../utils/whatsapp';
+import {
+  findMerchandiseByBarcode,
+  findOrderByBarcode,
+  getScannerSoundEnabled,
+  normalizeBarcode,
+  playScanBeep,
+  setScannerSoundEnabled,
+  useBarcodeScanner
+} from '../utils/barcodeScanner';
 
 interface POSViewProps {
   merchandise: MerchandiseItem[];
   sales: POSSale[];
+  orders?: RepairOrder[];
   clients?: ClientProfile[];
   settings: WorkshopSettings;
   onSaveMerchandise: (items: MerchandiseItem[]) => void;
   onSaveSales: (sales: POSSale[]) => void;
   onPrintTicket: (sale: POSSale) => void;
+  pendingScanProduct?: MerchandiseItem | null;
+  onClearPendingScanProduct?: () => void;
+  onOpenOrderFromScan?: (order: RepairOrder, initialTab?: 'tracking' | 'financials' | 'delivery') => void;
+  scannerEnabled?: boolean;
 }
 
 interface CartItem {
@@ -55,16 +73,25 @@ interface CartItem {
 export const POSView: React.FC<POSViewProps> = ({
   merchandise,
   sales,
+  orders = [],
   clients = [],
   settings,
   onSaveMerchandise,
   onSaveSales,
-  onPrintTicket
+  onPrintTicket,
+  pendingScanProduct = null,
+  onClearPendingScanProduct,
+  onOpenOrderFromScan,
+  scannerEnabled = true
 }) => {
   const [activeTab, setActiveTab] = useState<'pos' | 'history'>('pos');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('todos');
   const [barcodeInput, setBarcodeInput] = useState('');
+  const [soundEnabled, setSoundEnabled] = useState(() => getScannerSoundEnabled());
+  const [lastScannedBanner, setLastScannedBanner] = useState<{ code: string; name: string; sku: string; stockLeft: number } | null>(null);
+  const [scannedOrderAlert, setScannedOrderAlert] = useState<RepairOrder | null>(null);
+  const barcodeInputRef = useRef<HTMLInputElement | null>(null);
 
   // Cart State
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -99,37 +126,21 @@ export const POSView: React.FC<POSViewProps> = ({
     });
   }, [merchandise, selectedCategory, searchQuery]);
 
-  // Handle Barcode Scan / Fast Add
-  const handleBarcodeSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!barcodeInput.trim()) return;
-
-    const query = barcodeInput.trim().toLowerCase();
-    const found = merchandise.find(
-      m => m.sku.toLowerCase() === query || m.name.toLowerCase().includes(query)
-    );
-
-    if (found) {
-      setPosNotice(null);
-      handleAddToCart(found);
-      setBarcodeInput('');
-    } else {
-      setPosNotice(`No se encontró ningún producto con el código o SKU: "${barcodeInput}"`);
-    }
-  };
-
   // Add item to cart
-  const handleAddToCart = (product: MerchandiseItem) => {
+  const handleAddToCart = useCallback((product: MerchandiseItem, fromScanner = false) => {
     if (product.stock <= 0) {
       setPosNotice(`El producto "${product.name}" está agotado en inventario.`);
+      if (fromScanner) playScanBeep('error');
       return;
     }
 
+    let stockExceeded = false;
     setPosNotice(null);
     setCart(prev => {
       const existing = prev.find(item => item.merchandise.id === product.id);
       if (existing) {
         if (existing.quantity >= product.stock) {
+          stockExceeded = true;
           setPosNotice(`No hay más unidades disponibles de "${product.name}" (Stock máximo: ${product.stock}).`);
           return prev;
         }
@@ -141,6 +152,90 @@ export const POSView: React.FC<POSViewProps> = ({
       }
       return [...prev, { merchandise: product, quantity: 1, unitPrice: product.sellingPrice }];
     });
+
+    if (fromScanner) {
+      if (stockExceeded) {
+        playScanBeep('error');
+      } else {
+        playScanBeep('success');
+        setScannedOrderAlert(null);
+        setLastScannedBanner({
+          code: product.sku,
+          name: product.name,
+          sku: product.sku,
+          stockLeft: product.stock
+        });
+        setTimeout(() => {
+          setLastScannedBanner((curr) => (curr?.code === product.sku ? null : curr));
+        }, 3500);
+      }
+    }
+  }, []);
+
+  // Process barcode string (from global HID scanner or input submit)
+  const processBarcodeScan = useCallback((rawCode: string, allowNameFallback = false) => {
+    const cleaned = normalizeBarcode(rawCode);
+    if (!cleaned) return;
+
+    const exactMerch = findMerchandiseByBarcode(merchandise, cleaned);
+    if (exactMerch) {
+      handleAddToCart(exactMerch, true);
+      setBarcodeInput('');
+      return;
+    }
+
+    // If user scanned an equipment order barcode while on POS, offer quick jump to order checkout
+    const matchedOrder = findOrderByBarcode(orders, cleaned);
+    if (matchedOrder) {
+      playScanBeep('info');
+      setScannedOrderAlert(matchedOrder);
+      setPosNotice(null);
+      setBarcodeInput('');
+      return;
+    }
+
+    if (allowNameFallback) {
+      const q = cleaned.toLowerCase();
+      const byName = merchandise.find(m => m.name.toLowerCase().includes(q));
+      if (byName) {
+        handleAddToCart(byName, true);
+        setBarcodeInput('');
+        return;
+      }
+    }
+
+    playScanBeep('error');
+    setScannedOrderAlert(null);
+    setPosNotice(`No se encontró ningún producto con el código o SKU: "${cleaned}"`);
+  }, [merchandise, orders, handleAddToCart]);
+
+  // Global handheld scanner listener while on POS terminal tab
+  useBarcodeScanner({
+    enabled: scannerEnabled && activeTab === 'pos',
+    onScan: (code) => processBarcodeScan(code, false),
+  });
+
+  // Auto-add product sent from global QuickScan modal
+  useEffect(() => {
+    if (pendingScanProduct) {
+      setActiveTab('pos');
+      handleAddToCart(pendingScanProduct, true);
+      onClearPendingScanProduct?.();
+    }
+  }, [pendingScanProduct, handleAddToCart, onClearPendingScanProduct]);
+
+  // Handle Barcode Scan / Fast Add via input Enter
+  const handleBarcodeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!barcodeInput.trim()) return;
+    processBarcodeScan(barcodeInput, true);
+  };
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setScannerSoundEnabled(next);
+    if (next) playScanBeep('info');
   };
 
   // Adjust quantity in cart
@@ -355,11 +450,43 @@ export const POSView: React.FC<POSViewProps> = ({
           <div className="lg:col-span-7 space-y-4">
             
             {/* Fast Barcode & Name Scanner Bar */}
-            <div className="bg-[#0b132b]/80 border border-cyan-500/30 rounded-2xl p-4 backdrop-blur-md shadow-lg">
+            <div className="bg-[#0b132b]/80 border border-cyan-500/30 rounded-2xl p-4 backdrop-blur-md shadow-lg space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="inline-flex items-center gap-1.5 text-emerald-300 font-mono font-bold">
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                  </span>
+                  Escáner de mano activo (USB / Bluetooth)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => barcodeInputRef.current?.focus()}
+                    className="px-2 py-0.5 rounded-lg bg-[#070b14] hover:bg-cyan-950/60 border border-cyan-500/30 text-cyan-300 font-mono text-[10px] cursor-pointer"
+                  >
+                    Enfocar lector
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleSound}
+                    className={`p-1 rounded-lg border transition cursor-pointer ${
+                      soundEnabled
+                        ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                        : 'bg-zinc-900 border-zinc-700 text-zinc-500'
+                    }`}
+                    title={soundEnabled ? 'Silenciar beep de escáner' : 'Activar beep de escáner'}
+                  >
+                    {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
               <form onSubmit={handleBarcodeSubmit} className="flex items-center gap-2">
                 <div className="relative flex-1">
                   <Barcode className="w-4 h-4 text-cyan-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
+                    ref={barcodeInputRef}
                     type="text"
                     placeholder="Escanear código de barras o escribir SKU/nombre y presionar Enter..."
                     value={barcodeInput}
@@ -370,11 +497,58 @@ export const POSView: React.FC<POSViewProps> = ({
                 </div>
                 <button
                   type="submit"
-                  className="px-4 py-2.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 font-bold text-xs border border-cyan-500/40 transition whitespace-nowrap"
+                  className="px-4 py-2.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 font-bold text-xs border border-cyan-500/40 transition whitespace-nowrap cursor-pointer"
                 >
                   + Agregar
                 </button>
               </form>
+
+              {lastScannedBanner && (
+                <div className="p-2.5 rounded-xl bg-emerald-950/50 border border-emerald-500/45 text-emerald-200 text-xs flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span className="truncate">
+                      Escaneado: <strong className="text-white">{lastScannedBanner.name}</strong>{' '}
+                      <span className="font-mono text-emerald-300">({lastScannedBanner.sku})</span>
+                    </span>
+                  </span>
+                  <span className="text-[10px] font-mono text-emerald-300 shrink-0">
+                    +1 al ticket
+                  </span>
+                </div>
+              )}
+
+              {scannedOrderAlert && (
+                <div className="p-2.5 rounded-xl bg-cyan-950/60 border border-cyan-400/50 text-cyan-100 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-cyan-300 shrink-0" />
+                    <span>
+                      Este código pertenece al equipo <strong>{scannedOrderAlert.orderNumber}</strong> ({scannedOrderAlert.brand} {scannedOrderAlert.model}).
+                    </span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {onOpenOrderFromScan && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenOrderFromScan(scannedOrderAlert, 'delivery');
+                          setScannedOrderAlert(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        Dar Salida / Cobrar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setScannedOrderAlert(null)}
+                      className="text-zinc-400 hover:text-white px-1 cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Category Pills */}
               <div className="flex items-center gap-1.5 overflow-x-auto mt-3 pt-2 border-t border-cyan-500/10 scrollbar-thin">

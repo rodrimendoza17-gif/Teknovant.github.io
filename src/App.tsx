@@ -53,7 +53,21 @@ import type { AppliedAIQuotePayload } from './components/AIMarketQuotePanel';
 import { buildInitialPngRemisionFields } from './components/EditablePngRemisionSheet';
 import { buildInitialPngQuoteFields } from './components/EditablePngQuoteSheet';
 import { generatePngRemisionPdf, generatePngQuotePdf } from './utils/pdfExport';
-import { calculateOrderTotals, generateWhatsAppMessage } from './utils/whatsapp';
+import {
+  calculateOrderTotals,
+  generateWhatsAppMessage,
+  formatCurrency,
+  STATUS_LABELS,
+} from './utils/whatsapp';
+import { QuickScanModal } from './components/QuickScanModal';
+import { BarcodeLabelModal, BarcodeLabelItem } from './components/BarcodeLabelModal';
+import {
+  findMerchandiseByBarcode,
+  findOrderByBarcode,
+  getOrderEffectiveBarcode,
+  playScanBeep,
+  useBarcodeScanner,
+} from './utils/barcodeScanner';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
@@ -91,7 +105,19 @@ export default function App() {
   const [showOrderModal, setShowOrderModal] = useState(false);
   const [orderToEdit, setOrderToEdit] = useState<RepairOrder | null>(null);
   const [preselectedClientForOrder, setPreselectedClientForOrder] = useState<ClientProfile | null>(null);
+  const [initialBarcodeForOrder, setInitialBarcodeForOrder] = useState<string | null>(null);
   const [selectedOrderForDetail, setSelectedOrderForDetail] = useState<RepairOrder | null>(null);
+  const [selectedOrderInitialTab, setSelectedOrderInitialTab] = useState<'tracking' | 'financials' | 'delivery'>('tracking');
+
+  // Handheld barcode scanner & label printing state
+  const [showQuickScan, setShowQuickScan] = useState(false);
+  const [quickScanCode, setQuickScanCode] = useState('');
+  const [globalLabelItems, setGlobalLabelItems] = useState<BarcodeLabelItem[] | null>(null);
+  const [pendingPOSScanProduct, setPendingPOSScanProduct] = useState<MerchandiseItem | null>(null);
+  const [inventoryScanHandoff, setInventoryScanHandoff] = useState<{
+    search?: string | null;
+    create?: string | null;
+  }>({});
 
   // Document printing modal (PDF)
   const [docModal, setDocModal] = useState<{
@@ -268,6 +294,39 @@ export default function App() {
     };
   }, [currentUser, currentTab, whatsappSession?.status, applyWhatsAppResponse]);
 
+  // Global handheld USB/Bluetooth barcode scanner (when current view doesn't handle its own scan)
+  const hasOverlayModal = Boolean(
+    showOrderModal ||
+      selectedOrderForDetail ||
+      docModal.isOpen ||
+      ticketModal.isOpen ||
+      showQuickScan ||
+      globalLabelItems
+  );
+
+  const isGlobalScanActive = Boolean(
+    currentUser &&
+      !hasOverlayModal &&
+      currentTab !== 'pos' &&
+      currentTab !== 'inventory' &&
+      currentTab !== 'orders'
+  );
+
+  useBarcodeScanner({
+    enabled: isGlobalScanActive,
+    onScan: (code) => {
+      const matchedOrder = findOrderByBarcode(orders, code);
+      const matchedMerch = findMerchandiseByBarcode(merchandise, code);
+      if (matchedOrder || matchedMerch) {
+        playScanBeep('success');
+      } else {
+        playScanBeep('info');
+      }
+      setQuickScanCode(code);
+      setShowQuickScan(true);
+    },
+  });
+
   const handleAuthenticated = async (user: AuthUser) => {
     setCurrentUser(user);
     setCurrentTab('dashboard');
@@ -310,6 +369,7 @@ export default function App() {
     setShowOrderModal(false);
     setOrderToEdit(null);
     setPreselectedClientForOrder(null);
+    setInitialBarcodeForOrder(null);
 
     if (selectedOrderForDetail && selectedOrderForDetail.id === order.id) {
       setSelectedOrderForDetail(res.order);
@@ -588,6 +648,10 @@ export default function App() {
         user={currentUser}
         onLogout={handleLogout}
         whatsappConnected={isWhatsAppConnected}
+        onOpenScanner={() => {
+          setQuickScanCode('');
+          setShowQuickScan(true);
+        }}
       />
 
       {/* Real-time WebSocket Toast Banner */}
@@ -651,10 +715,14 @@ export default function App() {
           <OrdersView
             orders={orders}
             settings={settings}
-            onSelectOrder={(ord) => setSelectedOrderForDetail(ord)}
-            onNewOrder={() => {
+            onSelectOrder={(ord, tab) => {
+              setSelectedOrderInitialTab(tab || 'tracking');
+              setSelectedOrderForDetail(ord);
+            }}
+            onNewOrder={(code) => {
               setOrderToEdit(null);
               setPreselectedClientForOrder(null);
+              setInitialBarcodeForOrder(code || null);
               setShowOrderModal(true);
             }}
             onDeleteOrder={handleDeleteOrder}
@@ -674,6 +742,7 @@ export default function App() {
             }}
             whatsappConnected={isWhatsAppConnected}
             onSendWhatsApp={handleSendWhatsApp}
+            scannerEnabled={!hasOverlayModal}
           />
         )}
 
@@ -719,6 +788,10 @@ export default function App() {
             settings={settings}
             onSaveMerchandise={handleSaveMerchandise}
             onNavigateToPOS={() => setCurrentTab('pos')}
+            initialBarcodeSearch={inventoryScanHandoff.search ?? null}
+            initialCreateBarcode={inventoryScanHandoff.create ?? null}
+            onClearInitialBarcode={() => setInventoryScanHandoff({})}
+            scannerEnabled={!hasOverlayModal}
           />
         )}
 
@@ -727,6 +800,7 @@ export default function App() {
           <POSView
             merchandise={merchandise}
             sales={posSales}
+            orders={orders}
             clients={clients}
             settings={settings}
             onSaveMerchandise={handleSaveMerchandise}
@@ -737,6 +811,13 @@ export default function App() {
                 sale
               });
             }}
+            pendingScanProduct={pendingPOSScanProduct}
+            onClearPendingScanProduct={() => setPendingPOSScanProduct(null)}
+            onOpenOrderFromScan={(ord, tab) => {
+              setSelectedOrderInitialTab(tab || 'delivery');
+              setSelectedOrderForDetail(ord);
+            }}
+            scannerEnabled={!hasOverlayModal}
           />
         )}
 
@@ -845,6 +926,7 @@ export default function App() {
         <OrderModal
           orderToEdit={orderToEdit}
           initialClient={preselectedClientForOrder}
+          initialBarcode={initialBarcodeForOrder}
           clients={clients}
           orders={orders}
           settings={settings}
@@ -854,6 +936,7 @@ export default function App() {
             setShowOrderModal(false);
             setOrderToEdit(null);
             setPreselectedClientForOrder(null);
+            setInitialBarcodeForOrder(null);
           }}
           existingCount={orders.length}
         />
@@ -862,8 +945,10 @@ export default function App() {
       {/* Order Detail & Tracking Management Modal */}
       {selectedOrderForDetail && (
         <OrderDetailModal
+          key={`${selectedOrderForDetail.id}-${selectedOrderInitialTab}`}
           order={selectedOrderForDetail}
           settings={settings}
+          initialTab={selectedOrderInitialTab}
           onUpdateOrder={handleUpdateOrder}
           onDeleteOrder={handleDeleteOrder}
           onOpenDocument={(type, overrideOrder) => {
@@ -877,7 +962,10 @@ export default function App() {
             setOrderToEdit(ord);
             setShowOrderModal(true);
           }}
-          onClose={() => setSelectedOrderForDetail(null)}
+          onClose={() => {
+            setSelectedOrderForDetail(null);
+            setSelectedOrderInitialTab('tracking');
+          }}
           whatsappConnected={isWhatsAppConnected}
           onSendWhatsApp={handleSendWhatsApp}
           onSearchPartForOrder={(ord) => {
@@ -887,6 +975,7 @@ export default function App() {
               partQuery: ord.reportedFault || '',
             });
             setSelectedOrderForDetail(null);
+            setSelectedOrderInitialTab('tracking');
             setCurrentTab('parts');
           }}
         />
@@ -922,6 +1011,72 @@ export default function App() {
           order={ticketModal.order}
           settings={settings}
           onClose={() => setTicketModal({ isOpen: false })}
+        />
+      )}
+
+      {/* Global Handheld Barcode Quick Scan Modal */}
+      {showQuickScan && (
+        <QuickScanModal
+          initialCode={quickScanCode}
+          merchandise={merchandise}
+          orders={orders}
+          settings={settings}
+          onClose={() => {
+            setShowQuickScan(false);
+            setQuickScanCode('');
+          }}
+          onOpenOrder={(ord, tab) => {
+            setSelectedOrderInitialTab(tab || 'tracking');
+            setSelectedOrderForDetail(ord);
+          }}
+          onCreateOrderWithBarcode={(code) => {
+            setOrderToEdit(null);
+            setPreselectedClientForOrder(null);
+            setInitialBarcodeForOrder(code);
+            setShowOrderModal(true);
+          }}
+          onOpenInventoryWithCode={(code, createNew) => {
+            setInventoryScanHandoff(
+              createNew ? { search: null, create: code } : { search: code, create: null }
+            );
+            setCurrentTab('inventory');
+          }}
+          onSendProductToPOS={(item) => {
+            setPendingPOSScanProduct(item);
+            setCurrentTab('pos');
+          }}
+          onPrintOrderLabel={(ord) => {
+            setGlobalLabelItems([
+              {
+                code: getOrderEffectiveBarcode(ord),
+                title: `${ord.brand} ${ord.model}`.trim(),
+                subtitle: ord.clientName,
+                badge: `FOLIO: ${ord.orderNumber}`,
+                priceText: STATUS_LABELS[ord.status]?.label,
+                footer: ord.serialOrImei ? `IMEI/SN: ${ord.serialOrImei}` : undefined,
+              },
+            ]);
+          }}
+          onPrintMerchLabel={(item) => {
+            setGlobalLabelItems([
+              {
+                code: item.sku,
+                title: item.name,
+                subtitle: item.category,
+                badge: `SKU: ${item.sku}`,
+                priceText: formatCurrency(item.sellingPrice, settings.currency || '$'),
+              },
+            ]);
+          }}
+        />
+      )}
+
+      {/* Global Barcode Label Print Modal */}
+      {globalLabelItems && (
+        <BarcodeLabelModal
+          items={globalLabelItems}
+          settings={settings}
+          onClose={() => setGlobalLabelItems(null)}
         />
       )}
 

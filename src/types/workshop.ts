@@ -61,6 +61,7 @@ export interface RepairOrder {
   brand: string;
   model: string;
   serialOrImei: string;
+  barcode?: string; // Código de barras de etiqueta interna (por defecto usa orderNumber)
   color?: string;
   passcode?: string;
   patternCode?: string; // Patrón desbloqueo ej: "1-2-5-8"

@@ -74,6 +74,8 @@
   #printable-document *,
   #printable-ticket,
   #printable-ticket *,
+  #printable-barcode-labels,
+  #printable-barcode-labels *,
   .thermal-ticket-container,
   .thermal-ticket-container * {
     visibility: visible !important;
@@ -151,6 +153,29 @@
     max-width: 54mm !important;
     font-size: 10px !important;
     padding: 1mm 2mm !important;
+  }
+
+  /* Printable barcode sticker labels (thermal roll or sticker sheet) */
+  #printable-barcode-labels {
+    display: block !important;
+    position: fixed !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 2mm !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  #printable-barcode-labels .barcode-label-card {
+    background: #ffffff !important;
+    color: #000000 !important;
+    border: 1px dashed #999999 !important;
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
   }
 
   @page {

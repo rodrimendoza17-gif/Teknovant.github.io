@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   X,
   Smartphone,
@@ -21,15 +21,20 @@ import {
   Search,
   Users,
   History,
-  RotateCcw
+  RotateCcw,
+  Barcode,
+  Zap
 } from 'lucide-react';
 import { RepairOrder, DeviceType, Priority, WorkshopSettings, ClientProfile } from '../types/workshop';
 import { SignaturePad } from './SignaturePad';
 import { formatCurrency } from '../utils/whatsapp';
+import { BarcodeSvg } from './BarcodeLabelModal';
+import { generateBarcodeCode, normalizeBarcode, playScanBeep } from '../utils/barcodeScanner';
 
 interface OrderModalProps {
   orderToEdit?: RepairOrder | null;
   initialClient?: ClientProfile | null;
+  initialBarcode?: string | null;
   clients?: ClientProfile[];
   orders?: RepairOrder[];
   settings: WorkshopSettings;
@@ -60,6 +65,7 @@ const POPULAR_BRANDS = [
 export const OrderModal: React.FC<OrderModalProps> = ({
   orderToEdit,
   initialClient,
+  initialBarcode,
   clients = [],
   orders = [],
   settings,
@@ -73,6 +79,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [sendWhatsAppPdfOnSave, setSendWhatsAppPdfOnSave] = useState<boolean>(
     !isEditing && whatsappConnected
   );
+  const barcodeInputRef = useRef<HTMLInputElement | null>(null);
+  const previewOrderNumber =
+    orderToEdit?.orderNumber || `REC-${new Date().getFullYear()}-${String(existingCount + 1).padStart(3, '0')}`;
 
   // Wizard tab step state: 1 (Cliente), 2 (Equipo), 3 (Diagnostico), 4 (Costos & Firma)
   const [activeStep, setActiveStep] = useState<number>(1);
@@ -104,6 +113,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [brand, setBrand] = useState(orderToEdit?.brand || '');
   const [model, setModel] = useState(orderToEdit?.model || '');
   const [serialOrImei, setSerialOrImei] = useState(orderToEdit?.serialOrImei || '');
+  const [barcode, setBarcode] = useState(orderToEdit?.barcode || initialBarcode || '');
   const [color, setColor] = useState(orderToEdit?.color || '');
   const [passcode, setPasscode] = useState(orderToEdit?.passcode || '');
   const [accessories, setAccessories] = useState<string[]>(orderToEdit?.accessories || []);
@@ -260,6 +270,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       brand: brand.trim(),
       model: model.trim(),
       serialOrImei: serialOrImei.trim(),
+      barcode: normalizeBarcode(barcode) || orderNumber,
       color: color.trim() || undefined,
       passcode: passcode.trim() || undefined,
       accessories,
@@ -679,12 +690,22 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-zinc-300 mb-1">Serial / IMEI:</label>
+                  <label className="block text-zinc-300 mb-1 flex items-center gap-1.5">
+                    <Barcode className="w-3.5 h-3.5 text-cyan-400" />
+                    Serial / IMEI (escaneable):
+                  </label>
                   <input
                     type="text"
-                    placeholder="Ej: 356789123456789"
+                    data-no-global-scan="true"
+                    placeholder="Escanea caja o ej: 356789123456789"
                     value={serialOrImei}
                     onChange={(e) => setSerialOrImei(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        playScanBeep('success');
+                      }
+                    }}
                     className="w-full rounded-xl border border-cyan-500/20 bg-[#070b16] px-3.5 py-2.5 text-white outline-none font-mono"
                   />
                 </div>
@@ -711,6 +732,60 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     value={passcode}
                     onChange={(e) => setPasscode(e.target.value)}
                     className="w-full rounded-xl border border-cyan-500/20 bg-[#070b16] px-3.5 py-2.5 text-amber-300 outline-none font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Equipment Barcode / Sticker Assignment */}
+              <div className="p-3.5 rounded-2xl bg-[#070b16] border border-cyan-500/25 flex flex-col sm:flex-row sm:items-center gap-4">
+                <div className="flex-1 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-zinc-200 font-bold flex items-center gap-1.5">
+                      <Barcode className="w-4 h-4 text-cyan-400" />
+                      <span>Código de Barras / Etiqueta de Entrada</span>
+                    </label>
+                    <div className="flex items-center gap-2 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => barcodeInputRef.current?.focus()}
+                        className="text-emerald-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Barcode className="w-3 h-3" /> Escanear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBarcode(generateBarcodeCode('EQ'))}
+                        className="text-cyan-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Zap className="w-3 h-3" /> Generar
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    ref={barcodeInputRef}
+                    type="text"
+                    data-no-global-scan="true"
+                    placeholder={`Por defecto usará el folio: ${previewOrderNumber}`}
+                    value={barcode}
+                    onChange={(e) => setBarcode(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        playScanBeep('success');
+                      }
+                    }}
+                    className="w-full rounded-xl border border-cyan-500/35 bg-[#091024] px-3.5 py-2 text-cyan-300 placeholder-zinc-500 outline-none focus:ring-2 focus:ring-cyan-400 font-mono"
+                  />
+                  <p className="text-[10px] text-zinc-400">
+                    Escanea una etiqueta adhesiva existente o deja el folio automático para imprimir su código al recibir el equipo y escanearlo en la salida.
+                  </p>
+                </div>
+                <div className="bg-white rounded-xl p-2 shrink-0 flex items-center justify-center self-start sm:self-center">
+                  <BarcodeSvg
+                    value={normalizeBarcode(barcode) || previewOrderNumber}
+                    height={36}
+                    width={1.35}
+                    fontSize={10}
                   />
                 </div>
               </div>

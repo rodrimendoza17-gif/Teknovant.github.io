@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import {
   Search,
   Filter,
@@ -22,11 +22,24 @@ import {
   ShieldCheck,
   Check,
   Trash2,
-  Loader2
+  Loader2,
+  Barcode,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { RepairOrder, OrderStatus, Priority, WorkshopSettings } from '../types/workshop';
 import { calculateOrderTotals, formatCurrency, openWhatsApp, generateWhatsAppMessage, STATUS_LABELS } from '../utils/whatsapp';
 import type { SendWhatsAppPayload } from './WhatsAppSessionView';
+import { BarcodeLabelModal } from './BarcodeLabelModal';
+import {
+  findOrderByBarcode,
+  getOrderEffectiveBarcode,
+  getScannerSoundEnabled,
+  normalizeBarcode,
+  playScanBeep,
+  setScannerSoundEnabled,
+  useBarcodeScanner
+} from '../utils/barcodeScanner';
 import { buildInitialPngRemisionFields } from './EditablePngRemisionSheet';
 import { buildInitialPngPaymentNoteFields } from './EditablePngPaymentNoteSheet';
 import { generatePngRemisionPdf, generatePngPaymentNotePdf } from '../utils/pdfExport';
@@ -34,13 +47,14 @@ import { generatePngRemisionPdf, generatePngPaymentNotePdf } from '../utils/pdfE
 interface OrdersViewProps {
   orders: RepairOrder[];
   settings: WorkshopSettings;
-  onSelectOrder: (order: RepairOrder) => void;
-  onNewOrder: () => void;
+  onSelectOrder: (order: RepairOrder, initialTab?: 'tracking' | 'financials' | 'delivery') => void;
+  onNewOrder: (initialBarcode?: string) => void;
   onDeleteOrder: (orderId: string) => void;
   onPrintRemision: (order: RepairOrder) => void;
   onPrintRecibo: (order: RepairOrder) => void;
   whatsappConnected?: boolean;
   onSendWhatsApp?: (payload: SendWhatsAppPayload) => Promise<void>;
+  scannerEnabled?: boolean;
 }
 
 export const OrdersView: React.FC<OrdersViewProps> = ({
@@ -52,7 +66,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   onPrintRemision,
   onPrintRecibo,
   whatsappConnected = false,
-  onSendWhatsApp
+  onSendWhatsApp,
+  scannerEnabled = true
 }) => {
   const currency = settings.currency || '$';
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
@@ -63,6 +78,38 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [sendingOrderId, setSendingOrderId] = useState<string | null>(null);
   const [sentOrderId, setSentOrderId] = useState<string | null>(null);
+  const [labelOrder, setLabelOrder] = useState<RepairOrder | null>(null);
+  const [scanNotFoundCode, setScanNotFoundCode] = useState<string | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(() => getScannerSoundEnabled());
+
+  const handleOrderScan = useCallback((rawCode: string) => {
+    const cleaned = normalizeBarcode(rawCode);
+    if (!cleaned) return;
+    const found = findOrderByBarcode(orders, cleaned);
+    if (found) {
+      playScanBeep('success');
+      setScanNotFoundCode(null);
+      setSearchTerm('');
+      // If ready for pickup, jump straight to Delivery/Exit tab for instant checkout
+      const targetTab = found.status === 'listo' ? 'delivery' : 'tracking';
+      onSelectOrder(found, targetTab);
+    } else {
+      playScanBeep('info');
+      setScanNotFoundCode(cleaned);
+    }
+  }, [orders, onSelectOrder]);
+
+  useBarcodeScanner({
+    enabled: scannerEnabled && !labelOrder,
+    onScan: handleOrderScan,
+  });
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setScannerSoundEnabled(next);
+    if (next) playScanBeep('info');
+  };
 
   const handleQuickWhatsApp = async (ord: RepairOrder) => {
     const isPaidOrDelivered = ord.status === 'entregado';
@@ -113,13 +160,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   // Filtered orders
   const filteredOrders = useMemo(() => {
     return orders.filter((o) => {
+      const q = searchTerm.toLowerCase();
       const matchSearch =
-        o.orderNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        o.clientName.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        o.orderNumber.toLowerCase().includes(q) ||
+        (o.barcode && o.barcode.toLowerCase().includes(q)) ||
+        o.clientName.toLowerCase().includes(q) ||
         o.clientPhone.includes(searchTerm) ||
-        o.model.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        o.brand.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (o.serialOrImei && o.serialOrImei.toLowerCase().includes(searchTerm.toLowerCase()));
+        o.model.toLowerCase().includes(q) ||
+        o.brand.toLowerCase().includes(q) ||
+        (o.serialOrImei && o.serialOrImei.toLowerCase().includes(q));
 
       const matchStatus = selectedStatusFilter === 'all' || o.status === selectedStatusFilter;
       const matchPriority = selectedPriorityFilter === 'all' || o.priority === selectedPriorityFilter;
@@ -156,16 +205,36 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       <div className="hud-panel p-4 rounded-3xl space-y-3">
         <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
           
-          {/* Main search input */}
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-cyan-400 absolute left-3.5 top-3.5" />
-            <input
-              type="text"
-              placeholder="Buscar por IMEI, # Orden, Cliente, Celular, Modelo (ej: iPhone, ThinkPad, PS5)..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-10 pr-4 py-2.5 text-xs font-mono rounded-2xl border border-cyan-500/20 bg-[#070b16] text-white placeholder-zinc-500 outline-none focus:ring-2 focus:ring-cyan-400 focus:border-cyan-400"
-            />
+          {/* Main search / barcode scanner input */}
+          <div className="relative flex-1 flex items-center gap-2">
+            <div className="relative flex-1">
+              <Barcode className="w-4 h-4 text-cyan-400 absolute left-3.5 top-3" />
+              <input
+                type="text"
+                placeholder="Escanea etiqueta / IMEI / folio para entrada o salida, o busca cliente/modelo..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && searchTerm.trim()) {
+                    e.preventDefault();
+                    handleOrderScan(searchTerm);
+                  }
+                }}
+                className="w-full pl-10 pr-4 py-2.5 text-xs font-mono rounded-2xl border border-cyan-500/25 bg-[#070b16] text-white placeholder-zinc-500 outline-none focus:ring-2 focus:ring-cyan-400 focus:border-cyan-400"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={handleToggleSound}
+              className={`p-2.5 rounded-xl border transition cursor-pointer shrink-0 ${
+                soundEnabled
+                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                  : 'bg-zinc-900 border-zinc-700 text-zinc-500'
+              }`}
+              title={soundEnabled ? 'Silenciar sonido de escáner' : 'Activar sonido de escáner'}
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
           </div>
 
           {/* Filters & View switcher */}
@@ -221,14 +290,46 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </div>
 
             <button
-              onClick={onNewOrder}
-              className="flex items-center gap-2 bg-gradient-to-r from-cyan-400 to-blue-600 hover:from-cyan-300 hover:to-blue-500 text-white font-extrabold px-4 py-2.5 rounded-xl text-xs font-mono shadow-[0_0_15px_rgba(0,242,254,0.3)] transition active:scale-95 border border-cyan-200/40"
+              onClick={() => onNewOrder()}
+              className="flex items-center gap-2 bg-gradient-to-r from-cyan-400 to-blue-600 hover:from-cyan-300 hover:to-blue-500 text-white font-extrabold px-4 py-2.5 rounded-xl text-xs font-mono shadow-[0_0_15px_rgba(0,242,254,0.3)] transition active:scale-95 border border-cyan-200/40 cursor-pointer"
             >
               <PlusCircle className="w-4 h-4" />
               <span>+ Nueva Remisión</span>
             </button>
           </div>
         </div>
+
+        {/* Scanned Unknown Equipment Barcode Prompt */}
+        {scanNotFoundCode && (
+          <div className="p-3 rounded-2xl bg-amber-950/45 border border-amber-500/45 text-amber-100 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2">
+              <Barcode className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>
+                No hay ninguna orden registrada con el código <strong className="text-white">{scanNotFoundCode}</strong>.
+              </span>
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const code = scanNotFoundCode;
+                  setScanNotFoundCode(null);
+                  onNewOrder(code);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] cursor-pointer"
+              >
+                + Dar Entrada a Equipo con este Código
+              </button>
+              <button
+                type="button"
+                onClick={() => setScanNotFoundCode(null)}
+                className="text-zinc-400 hover:text-white px-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Quick Status Chips */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs font-mono">
@@ -358,6 +459,15 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                               ) : (
                                 <MessageSquare className="w-3.5 h-3.5" />
                               )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => setLabelOrder(ord)}
+                              className="p-1.5 text-zinc-200 hover:bg-cyan-950/70 rounded-lg border border-cyan-500/25 transition cursor-pointer"
+                              title="Imprimir etiqueta de código de barras del equipo"
+                            >
+                              <Barcode className="w-3.5 h-3.5 text-cyan-300" />
                             </button>
 
                             <button
@@ -495,6 +605,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             )}
                           </button>
                           <button
+                            type="button"
+                            onClick={() => setLabelOrder(ord)}
+                            className="p-1.5 text-zinc-200 hover:bg-cyan-950/70 rounded-lg border border-cyan-500/25 transition cursor-pointer"
+                            title="Etiqueta de código de barras"
+                          >
+                            <Barcode className="w-3.5 h-3.5 text-cyan-300" />
+                          </button>
+                          <button
                             onClick={() => onPrintRemision(ord)}
                             className="p-1.5 text-cyan-400 hover:bg-cyan-950/60 rounded-lg border border-cyan-500/30 transition"
                             title="Remisión PDF"
@@ -548,6 +666,25 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </table>
           </div>
         </div>
+      )}
+
+      {labelOrder && (
+        <BarcodeLabelModal
+          settings={settings}
+          heading={`Etiqueta de Equipo • ${labelOrder.orderNumber}`}
+          items={[
+            {
+              code: getOrderEffectiveBarcode(labelOrder),
+              title: `${labelOrder.brand} ${labelOrder.model}`.trim(),
+              subtitle: `Cliente: ${labelOrder.clientName}`,
+              priceText: labelOrder.orderNumber,
+              badge: labelOrder.serialOrImei ? `IMEI/S/N: ${labelOrder.serialOrImei}` : undefined,
+              footer: labelOrder.reportedFault ? labelOrder.reportedFault.slice(0, 42) : undefined,
+              copies: 1,
+            },
+          ]}
+          onClose={() => setLabelOrder(null)}
+        />
       )}
 
     </div>

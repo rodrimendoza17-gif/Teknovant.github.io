@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
 import {
   Package,
   Plus,
@@ -20,15 +20,32 @@ import {
   Sparkles,
   Zap,
   ShoppingBag,
-  Info
+  Info,
+  Printer,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { MerchandiseItem, MerchandiseCategory, WorkshopSettings } from '../types/workshop';
+import { BarcodeLabelItem, BarcodeLabelModal, BarcodeSvg } from './BarcodeLabelModal';
+import {
+  findMerchandiseByBarcode,
+  generateBarcodeCode,
+  getScannerSoundEnabled,
+  normalizeBarcode,
+  playScanBeep,
+  setScannerSoundEnabled,
+  useBarcodeScanner
+} from '../utils/barcodeScanner';
 
 interface InventoryViewProps {
   merchandise: MerchandiseItem[];
   settings: WorkshopSettings;
   onSaveMerchandise: (items: MerchandiseItem[]) => void;
   onNavigateToPOS?: () => void;
+  initialBarcodeSearch?: string | null;
+  initialCreateBarcode?: string | null;
+  onClearInitialBarcode?: () => void;
+  scannerEnabled?: boolean;
 }
 
 const CATEGORIES: { id: MerchandiseCategory; label: string; iconColor: string }[] = [
@@ -48,12 +65,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   merchandise,
   settings,
   onSaveMerchandise,
-  onNavigateToPOS
+  onNavigateToPOS,
+  initialBarcodeSearch = null,
+  initialCreateBarcode = null,
+  onClearInitialBarcode,
+  scannerEnabled = true
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('todos');
   const [stockFilter, setStockFilter] = useState<'todos' | 'bajo' | 'agotado'>('todos');
-  
+  const [labelItems, setLabelItems] = useState<BarcodeLabelItem[] | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(() => getScannerSoundEnabled());
+  const [scanAlert, setScanAlert] = useState<{
+    code: string;
+    found?: MerchandiseItem;
+  } | null>(null);
+  const skuInputRef = useRef<HTMLInputElement | null>(null);
+
   // Modal state
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<MerchandiseItem | null>(null);
@@ -136,11 +164,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     });
   }, [merchandise, selectedCategory, stockFilter, searchQuery]);
 
-  // Open modal for add
-  const handleOpenAdd = () => {
+  // Open modal for add (optionally prefilled with a scanned barcode)
+  const handleOpenAdd = useCallback((prefilledSku?: string) => {
     const category = (selectedCategory !== 'todos' ? selectedCategory : 'cargadores') as MerchandiseCategory;
     const prefix = category.substring(0, 3).toUpperCase();
-    const autoSku = `${prefix}-${Math.floor(100 + Math.random() * 900)}`;
+    const autoSku = prefilledSku ? normalizeBarcode(prefilledSku) : generateBarcodeCode(prefix);
 
     setFormData({
       name: '',
@@ -149,15 +177,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       brand: '',
       costPrice: 0,
       sellingPrice: 0,
-      stock: 5,
+      stock: 1,
       minStock: 2,
       location: 'Vitrina Principal',
       compatibility: '',
       description: ''
     });
     setEditingItem(null);
+    setScanAlert(null);
     setIsModalOpen(true);
-  };
+  }, [selectedCategory]);
 
   // Open modal for edit
   const handleOpenEdit = (item: MerchandiseItem) => {
@@ -178,11 +207,64 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsModalOpen(true);
   };
 
+  // Build printable label payload for a merchandise item
+  const buildMerchLabel = useCallback((item: { sku: string; name: string; brand?: string; sellingPrice: number; location?: string }): BarcodeLabelItem => ({
+    code: item.sku,
+    title: item.name,
+    subtitle: item.brand || undefined,
+    priceText: `$${Number(item.sellingPrice || 0).toLocaleString()} ${currency}`,
+    footer: item.location ? `Ubicación: ${item.location}` : undefined,
+    copies: 1
+  }), [currency]);
+
+  // Handle handheld scanner in Inventory view
+  const handleInventoryScan = useCallback((rawCode: string) => {
+    const cleaned = normalizeBarcode(rawCode);
+    if (!cleaned) return;
+    const found = findMerchandiseByBarcode(merchandise, cleaned);
+    if (found) {
+      playScanBeep('success');
+      setSelectedCategory('todos');
+      setStockFilter('todos');
+      setSearchQuery(found.sku);
+      setScanAlert({ code: cleaned, found });
+    } else {
+      playScanBeep('info');
+      setScanAlert({ code: cleaned });
+    }
+  }, [merchandise]);
+
+  useBarcodeScanner({
+    enabled: scannerEnabled && !isModalOpen && !labelItems,
+    onScan: handleInventoryScan,
+  });
+
+  // Handle handoffs from global QuickScanModal
+  useEffect(() => {
+    if (initialCreateBarcode) {
+      handleOpenAdd(initialCreateBarcode);
+      onClearInitialBarcode?.();
+    } else if (initialBarcodeSearch) {
+      setSelectedCategory('todos');
+      setStockFilter('todos');
+      setSearchQuery(initialBarcodeSearch);
+      const found = findMerchandiseByBarcode(merchandise, initialBarcodeSearch);
+      if (found) setScanAlert({ code: initialBarcodeSearch, found });
+      onClearInitialBarcode?.();
+    }
+  }, [initialBarcodeSearch, initialCreateBarcode, handleOpenAdd, merchandise, onClearInitialBarcode]);
+
   // Quick SKU generator
   const handleGenerateSku = () => {
     const prefix = formData.category.substring(0, 3).toUpperCase();
-    const random = Math.floor(1000 + Math.random() * 9000);
-    setFormData(prev => ({ ...prev, sku: `${prefix}-${random}` }));
+    setFormData(prev => ({ ...prev, sku: generateBarcodeCode(prefix) }));
+  };
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    setScannerSoundEnabled(next);
+    if (next) playScanBeep('info');
   };
 
   // Save form
@@ -256,11 +338,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {filteredItems.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setLabelItems(filteredItems.map(buildMerchLabel))}
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-[#0b142c] hover:bg-[#12224d] text-cyan-300 font-bold text-xs border border-cyan-500/35 transition cursor-pointer"
+              title="Imprimir hoja de etiquetas de código de barras para los productos visibles"
+            >
+              <Printer className="w-4 h-4" />
+              <span className="hidden sm:inline">Etiquetas ({filteredItems.length})</span>
+            </button>
+          )}
+
           {onNavigateToPOS && (
             <button
               onClick={onNavigateToPOS}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-300 font-bold text-xs border border-emerald-500/40 shadow-[0_0_15px_rgba(16,185,129,0.2)] transition active:scale-95"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-300 font-bold text-xs border border-emerald-500/40 shadow-[0_0_15px_rgba(16,185,129,0.2)] transition active:scale-95 cursor-pointer"
             >
               <ShoppingBag className="w-4 h-4 text-emerald-400" />
               <span>Abrir Punto de Venta (POS)</span>
@@ -268,8 +362,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           )}
 
           <button
-            onClick={handleOpenAdd}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white font-extrabold text-xs shadow-[0_0_20px_rgba(0,242,254,0.35)] transition transform active:scale-95 border border-cyan-300/30"
+            onClick={() => handleOpenAdd()}
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 via-blue-600 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white font-extrabold text-xs shadow-[0_0_20px_rgba(0,242,254,0.35)] transition transform active:scale-95 border border-cyan-300/30 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>+ Agregar Mercancía</span>
@@ -376,66 +470,171 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       </div>
 
       {/* Filter & Search Bar */}
-      <div className="bg-[#0b132b]/60 border border-cyan-500/20 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
-        
-        {/* Search */}
-        <div className="relative w-full sm:w-96">
-          <Search className="w-4 h-4 text-cyan-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            placeholder="Buscar por nombre, SKU, marca o compatibilidad..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full bg-[#070b14] border border-cyan-500/30 rounded-xl pl-10 pr-4 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-400"
-          />
-          {searchQuery && (
+      <div className="bg-[#0b132b]/60 border border-cyan-500/20 rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+          {/* Search / Barcode Scan */}
+          <div className="relative w-full sm:w-96 flex items-center gap-2">
+            <div className="relative flex-1">
+              <Barcode className="w-4 h-4 text-cyan-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Escanear código de barras o buscar SKU, nombre, marca..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && searchQuery.trim()) {
+                    e.preventDefault();
+                    handleInventoryScan(searchQuery);
+                  }
+                }}
+                className="w-full bg-[#070b14] border border-cyan-500/30 rounded-xl pl-10 pr-8 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-400 font-mono"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setScanAlert(null);
+                  }}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white text-xs cursor-pointer"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
             <button
-              onClick={() => setSearchQuery('')}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white text-xs"
+              type="button"
+              onClick={handleToggleSound}
+              className={`p-2 rounded-xl border transition cursor-pointer shrink-0 ${
+                soundEnabled
+                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-300'
+                  : 'bg-zinc-900 border-zinc-700 text-zinc-500'
+              }`}
+              title={soundEnabled ? 'Silenciar sonido de escáner' : 'Activar sonido de escáner'}
             >
-              ✕
+              {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
             </button>
-          )}
+          </div>
+
+          {/* Stock Filter Pills */}
+          <div className="flex items-center gap-2 self-start sm:self-auto text-xs">
+            <span className="text-zinc-400 flex items-center gap-1">
+              <Filter className="w-3.5 h-3.5" /> Estado:
+            </span>
+            <button
+              onClick={() => setStockFilter('todos')}
+              className={`px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+                stockFilter === 'todos'
+                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Todos
+            </button>
+            <button
+              onClick={() => setStockFilter('bajo')}
+              className={`px-3 py-1.5 rounded-lg font-medium transition flex items-center gap-1 cursor-pointer ${
+                stockFilter === 'bajo'
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'text-zinc-400 hover:text-amber-300'
+              }`}
+            >
+              <AlertTriangle className="w-3 h-3 text-amber-400" />
+              <span>Bajo Stock</span>
+            </button>
+            <button
+              onClick={() => setStockFilter('agotado')}
+              className={`px-3 py-1.5 rounded-lg font-medium transition cursor-pointer ${
+                stockFilter === 'agotado'
+                  ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                  : 'text-zinc-400 hover:text-rose-300'
+              }`}
+            >
+              Agotados
+            </button>
+          </div>
         </div>
 
-        {/* Stock Filter Pills */}
-        <div className="flex items-center gap-2 self-start sm:self-auto text-xs">
-          <span className="text-zinc-400 flex items-center gap-1">
-            <Filter className="w-3.5 h-3.5" /> Estado:
-          </span>
-          <button
-            onClick={() => setStockFilter('todos')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition ${
-              stockFilter === 'todos'
-                ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
-                : 'text-zinc-400 hover:text-white'
+        {/* Live Scan Result Banner */}
+        {scanAlert && (
+          <div
+            className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+              scanAlert.found
+                ? 'bg-emerald-950/45 border-emerald-500/45 text-emerald-100'
+                : 'bg-amber-950/45 border-amber-500/45 text-amber-100'
             }`}
           >
-            Todos
-          </button>
-          <button
-            onClick={() => setStockFilter('bajo')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition flex items-center gap-1 ${
-              stockFilter === 'bajo'
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                : 'text-zinc-400 hover:text-amber-300'
-            }`}
-          >
-            <AlertTriangle className="w-3 h-3 text-amber-400" />
-            <span>Bajo Stock</span>
-          </button>
-          <button
-            onClick={() => setStockFilter('agotado')}
-            className={`px-3 py-1.5 rounded-lg font-medium transition ${
-              stockFilter === 'agotado'
-                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                : 'text-zinc-400 hover:text-rose-300'
-            }`}
-          >
-            Agotados
-          </button>
-        </div>
-
+            {scanAlert.found ? (
+              <>
+                <span className="flex items-center gap-2">
+                  <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>
+                    Código detectado: <strong className="text-white">{scanAlert.found.name}</strong>{' '}
+                    <span className="font-mono text-emerald-300">({scanAlert.found.sku})</span> • Stock: {scanAlert.found.stock}
+                  </span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustStock(scanAlert.found!.id, 1)}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] cursor-pointer"
+                  >
+                    +1 Stock
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLabelItems([buildMerchLabel(scanAlert.found!)])}
+                    className="px-2.5 py-1 rounded-lg bg-[#0b142c] hover:bg-[#12224d] text-cyan-300 border border-cyan-500/35 font-bold text-[11px] cursor-pointer"
+                  >
+                    Imprimir Etiqueta
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenEdit(scanAlert.found!)}
+                    className="px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 font-bold text-[11px] cursor-pointer"
+                  >
+                    Editar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScanAlert(null);
+                      setSearchQuery('');
+                    }}
+                    className="text-zinc-400 hover:text-white px-1 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="flex items-center gap-2">
+                  <Barcode className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>
+                    El código <strong className="font-mono text-white">{scanAlert.code}</strong> no existe en tu inventario.
+                  </span>
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenAdd(scanAlert.code)}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[11px] cursor-pointer"
+                  >
+                    + Registrar Mercancía con este Código
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScanAlert(null)}
+                    className="text-zinc-400 hover:text-white px-1 cursor-pointer"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Merchandise Table */}
@@ -588,8 +787,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <td className="py-3.5 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           <button
+                            type="button"
+                            onClick={() => setLabelItems([buildMerchLabel(item)])}
+                            className="p-1.5 rounded-lg bg-[#070b14] hover:bg-cyan-950/70 text-cyan-300 border border-cyan-500/35 transition cursor-pointer"
+                            title="Imprimir Etiqueta de Código de Barras"
+                          >
+                            <Barcode className="w-3.5 h-3.5" />
+                          </button>
+                          <button
                             onClick={() => handleOpenEdit(item)}
-                            className="p-1.5 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/60 text-cyan-300 border border-cyan-500/30 transition"
+                            className="p-1.5 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/60 text-cyan-300 border border-cyan-500/30 transition cursor-pointer"
                             title="Editar Mercancía"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -685,20 +892,39 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     <label className="text-xs font-semibold text-zinc-300">
                       Código de Barras / SKU <span className="text-cyan-400">*</span>
                     </label>
-                    <button
-                      type="button"
-                      onClick={handleGenerateSku}
-                      className="text-[10px] text-cyan-400 hover:underline flex items-center gap-1"
-                    >
-                      <Zap className="w-3 h-3" /> Auto SKU
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => skuInputRef.current?.focus()}
+                        className="text-[10px] text-emerald-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                        title="Enfoca este campo y escanea el código físico con tu lector de mano"
+                      >
+                        <Barcode className="w-3 h-3" /> Escanear
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleGenerateSku}
+                        className="text-[10px] text-cyan-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <Zap className="w-3 h-3" /> Auto
+                      </button>
+                    </div>
                   </div>
                   <input
+                    ref={skuInputRef}
                     type="text"
                     required
-                    placeholder="Ej: CRG-20W-01"
+                    data-no-global-scan="true"
+                    placeholder="Escanea con lector o ej: CRG-20W-01"
                     value={formData.sku}
                     onChange={(e) => setFormData({ ...formData, sku: e.target.value })}
+                    onKeyDown={(e) => {
+                      // Prevent handheld scanner's trailing Enter from accidentally submitting an incomplete form
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        playScanBeep('success');
+                      }
+                    }}
                     className="w-full bg-[#070b14] border border-cyan-500/30 rounded-xl px-3.5 py-2 text-xs font-mono text-cyan-300 placeholder-zinc-500 focus:outline-none focus:border-cyan-400 uppercase"
                   />
                 </div>
@@ -718,6 +944,41 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   </select>
                 </div>
               </div>
+
+              {/* Live Barcode Preview */}
+              {formData.sku.trim() && (
+                <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-[#070b14] border border-cyan-500/25">
+                  <div className="bg-white rounded-lg px-2 py-1">
+                    <BarcodeSvg value={formData.sku} height={32} width={1.4} fontSize={10} />
+                  </div>
+                  <div className="flex-1 min-w-[160px] space-y-1">
+                    <div className="text-[11px] font-bold text-white">
+                      Vista previa lista para escáner de mano
+                    </div>
+                    <p className="text-[10px] text-zinc-400">
+                      Si el producto no tiene código de fábrica, imprime esta etiqueta CODE128 y pégala en el empaque.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLabelItems([
+                          buildMerchLabel({
+                            sku: formData.sku,
+                            name: formData.name || 'Producto Teknovant',
+                            brand: formData.brand,
+                            sellingPrice: formData.sellingPrice,
+                            location: formData.location,
+                          }),
+                        ])
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-200 border border-cyan-400/40 text-[11px] font-bold transition cursor-pointer"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Imprimir Etiqueta</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Brand & Location Row */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -860,6 +1121,20 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
           </div>
         </div>
+      )}
+
+      {/* Barcode Label Printer Modal */}
+      {labelItems && (
+        <BarcodeLabelModal
+          items={labelItems}
+          settings={settings}
+          heading={
+            labelItems.length === 1
+              ? `Etiqueta de Código de Barras • ${labelItems[0].code}`
+              : `Etiquetas de Mercancía (${labelItems.length} productos)`
+          }
+          onClose={() => setLabelItems(null)}
+        />
       )}
 
     </div>

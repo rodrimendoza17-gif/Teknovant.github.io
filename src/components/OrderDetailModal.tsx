@@ -24,7 +24,8 @@ import {
   Loader2,
   ExternalLink,
   Paperclip,
-  PackageSearch
+  PackageSearch,
+  Barcode
 } from 'lucide-react';
 import {
   RepairOrder,
@@ -45,6 +46,8 @@ import {
 } from '../utils/whatsapp';
 import type { SendWhatsAppPayload } from './WhatsAppSessionView';
 import { SignaturePad } from './SignaturePad';
+import { BarcodeLabelModal, BarcodeSvg } from './BarcodeLabelModal';
+import { getOrderEffectiveBarcode } from '../utils/barcodeScanner';
 import { buildInitialPngRemisionFields } from './EditablePngRemisionSheet';
 import { buildInitialPngPaymentNoteFields } from './EditablePngPaymentNoteSheet';
 import {
@@ -57,6 +60,7 @@ import {
 interface OrderDetailModalProps {
   order: RepairOrder;
   settings: WorkshopSettings;
+  initialTab?: 'tracking' | 'financials' | 'delivery';
   onUpdateOrder: (updatedOrder: RepairOrder) => void;
   onDeleteOrder?: (orderId: string) => void;
   onOpenDocument: (type: 'remision_entrada' | 'recibo_entrega' | 'factura', overrideOrder?: RepairOrder) => void;
@@ -81,6 +85,7 @@ const ALL_STATUSES: OrderStatus[] = [
 export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
   order,
   settings,
+  initialTab = 'tracking',
   onUpdateOrder,
   onDeleteOrder,
   onOpenDocument,
@@ -92,9 +97,11 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
 }) => {
   const currency = settings.currency || '$';
   const totals = calculateOrderTotals(order);
+  const effectiveBarcode = getOrderEffectiveBarcode(order);
 
   // Active tab inside detail
-  const [activeTab, setActiveTab] = useState<'tracking' | 'financials' | 'delivery'>('tracking');
+  const [activeTab, setActiveTab] = useState<'tracking' | 'financials' | 'delivery'>(initialTab);
+  const [showBarcodeModal, setShowBarcodeModal] = useState(false);
   const [confirmDeleteOrder, setConfirmDeleteOrder] = useState(false);
   const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<string | null>(null);
 
@@ -500,6 +507,16 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
               <span>Remisión</span>
             </button>
 
+            <button
+              type="button"
+              onClick={() => setShowBarcodeModal(true)}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0b142c] hover:bg-[#12224d] text-emerald-300 border border-emerald-500/35 rounded-xl text-xs font-bold transition cursor-pointer"
+              title="Imprimir etiqueta de código de barras para pegar en el equipo"
+            >
+              <Barcode className="w-4 h-4 text-emerald-400" />
+              <span className="hidden sm:inline">Etiqueta</span>
+            </button>
+
             {onSearchPartForOrder && (
               <button
                 type="button"
@@ -808,7 +825,7 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
             <div className="space-y-6">
               
               {/* Device Quick Recap Card */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-[#0d1733] p-4 rounded-xl border border-cyan-500/20 text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3 bg-[#0d1733] p-4 rounded-xl border border-cyan-500/20 text-xs">
                 <div>
                   <span className="text-zinc-400 block text-[10px] uppercase font-bold">Falla Reportada:</span>
                   <p className="text-zinc-100 font-medium mt-0.5">{order.reportedFault}</p>
@@ -828,6 +845,20 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
                   <p className="text-zinc-200 italic">{order.physicalCondition || 'Sin observaciones'}</p>
                   <span className="text-zinc-400 block text-[10px] uppercase font-bold mt-2">Técnico a cargo:</span>
                   <p className="text-cyan-300 font-semibold">{order.technicianAssigned}</p>
+                </div>
+
+                <div className="flex flex-col items-center justify-center gap-1.5 bg-[#070b16] rounded-xl p-2.5 border border-cyan-500/20">
+                  <div className="bg-white rounded-lg p-1 max-w-full overflow-hidden">
+                    <BarcodeSvg value={effectiveBarcode} height={30} width={1.25} fontSize={9} />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowBarcodeModal(true)}
+                    className="text-[10px] font-bold text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Printer className="w-3 h-3" />
+                    <span>Imprimir Sticker</span>
+                  </button>
                 </div>
               </div>
 
@@ -1330,16 +1361,21 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
           {activeTab === 'delivery' && (
             <div className="space-y-6">
               
-              <div className="bg-[#061d19] p-4 rounded-xl border border-emerald-500/35 space-y-2">
-                <div className="flex items-center gap-2">
-                  <CheckCircle className="w-5 h-5 text-emerald-400" />
-                  <h4 className="text-sm font-bold text-emerald-100">
-                    Proceso de Entrega y Liquidación Final
-                  </h4>
+              <div className="bg-[#061d19] p-4 rounded-xl border border-emerald-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle className="w-5 h-5 text-emerald-400" />
+                    <h4 className="text-sm font-bold text-emerald-100">
+                      Proceso de Entrega y Liquidación Final
+                    </h4>
+                  </div>
+                  <p className="text-xs text-emerald-200/90">
+                    Antes de entregar el equipo, realiza las pruebas finales con el cliente, cobra el saldo pendiente ({formatCurrency(totals.balanceDue, currency)}) y solicita su firma de recibido conforme.
+                  </p>
                 </div>
-                <p className="text-xs text-emerald-200/90">
-                  Antes de entregar el equipo, realiza las pruebas finales con el cliente, cobra el saldo pendiente ({formatCurrency(totals.balanceDue, currency)}) y solicita su firma de recibido conforme.
-                </p>
+                <div className="bg-white rounded-xl p-1.5 shrink-0 self-start sm:self-center">
+                  <BarcodeSvg value={effectiveBarcode} height={30} width={1.25} fontSize={9} />
+                </div>
               </div>
 
               {/* Payment method for balance */}
@@ -1434,6 +1470,25 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({
         </div>
 
       </div>
+
+      {showBarcodeModal && (
+        <BarcodeLabelModal
+          settings={settings}
+          heading={`Etiqueta de Equipo • ${order.orderNumber}`}
+          items={[
+            {
+              code: effectiveBarcode,
+              title: `${order.brand} ${order.model}`.trim(),
+              subtitle: `Cliente: ${order.clientName}`,
+              priceText: order.orderNumber,
+              badge: order.serialOrImei ? `IMEI/S/N: ${order.serialOrImei}` : undefined,
+              footer: order.reportedFault ? order.reportedFault.slice(0, 42) : undefined,
+              copies: 1,
+            },
+          ]}
+          onClose={() => setShowBarcodeModal(false)}
+        />
+      )}
     </div>
   );
 };

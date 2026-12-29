@@ -19,7 +19,8 @@ import {
   CheckCheck,
   MessageSquare,
   Users,
-  PackageSearch
+  PackageSearch,
+  Barcode
 } from 'lucide-react';
 import { WorkshopSettings, StatusNotification, AuthUser } from '../types/workshop';
 
@@ -36,6 +37,7 @@ interface NavbarProps {
   user?: AuthUser | null;
   onLogout?: () => void;
   whatsappConnected?: boolean;
+  onOpenScanner?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -50,7 +52,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   onMarkNotificationsRead,
   user,
   onLogout,
-  whatsappConnected = false
+  whatsappConnected = false,
+  onOpenScanner
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -179,6 +182,18 @@ export const Navbar: React.FC<NavbarProps> = ({
               <Activity className="w-3.5 h-3.5 text-cyan-400 animate-pulse" />
               <span>{timeString}</span>
             </div>
+
+            {/* Global Handheld Barcode Scanner */}
+            {onOpenScanner && (
+              <button
+                type="button"
+                onClick={onOpenScanner}
+                className="relative p-2 rounded-xl bg-[#0b132b] border border-cyan-500/30 text-cyan-300 hover:text-white hover:border-cyan-400/70 transition"
+                title="Escáner de códigos de barras (USB / Bluetooth)"
+              >
+                <Barcode className="w-4 h-4" />
+              </button>
+            )}
 
             {/* Real-Time Notifications Bell */}
             <div className="relative">

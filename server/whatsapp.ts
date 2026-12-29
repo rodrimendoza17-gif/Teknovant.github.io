@@ -383,12 +383,18 @@ function ensureAuthDir() {
   }
 }
 
-function readCredsFile(filePath: string): { registered?: boolean; me?: { id?: string; name?: string } } | null {
+function readCredsFile(
+  filePath: string
+): { registered?: boolean; me?: { id?: string; name?: string }; account?: unknown } | null {
   try {
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, 'utf-8');
     if (!raw.trim()) return null;
-    const parsed = JSON.parse(raw) as { registered?: boolean; me?: { id?: string; name?: string } };
+    const parsed = JSON.parse(raw) as {
+      registered?: boolean;
+      me?: { id?: string; name?: string };
+      account?: unknown;
+    };
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch {
     return null;
@@ -483,8 +489,16 @@ function cleanupLegacyV6SessionsIfNeeded() {
   }
 }
 
-function isCredsLinked(creds: { registered?: boolean; me?: { id?: string } } | null | undefined): boolean {
-  return Boolean(creds?.registered);
+function isCredsLinked(
+  creds: { registered?: boolean; me?: { id?: string }; account?: unknown } | null | undefined
+): boolean {
+  // In Baileys v7, QR-code pairing populates creds.me.id + creds.account WITHOUT setting
+  // creds.registered = true (that flag is only set by 8-digit pairing-code flow).
+  // Meanwhile an unfinished pairing-code request sets creds.me.id WITHOUT creds.account.
+  // Checking me.id && (registered || account) accurately distinguishes a truly linked
+  // session (QR or pairing code) from an incomplete pairing attempt.
+  if (!creds?.me?.id) return false;
+  return Boolean(creds.registered || creds.account);
 }
 
 const FALLBACK_WA_VERSION: [number, number, number] = [2, 3000, 1058617510];
@@ -629,7 +643,7 @@ function startWatchdog() {
       !awaitingManualLink &&
       !isConnecting &&
       !reconnectTimer &&
-      consecutiveReplacedCount < 2 &&
+      consecutiveReplacedCount < 3 &&
       hasValidLinkedCreds()
     ) {
       reconnectAttemptCount = Math.max(1, reconnectAttemptCount + 1);
@@ -768,7 +782,7 @@ async function openBaileysSocket(options: {
       generateHighQualityLinkPreview: false,
       enableAutoSessionRecreation: true,
       enableRecentMessageCache: true,
-      keepAliveIntervalMs: 25_000,
+      keepAliveIntervalMs: 20_000,
       defaultQueryTimeoutMs: 60_000,
       connectTimeoutMs: 35_000,
       retryRequestDelayMs: 300,
@@ -1093,10 +1107,11 @@ async function openBaileysSocket(options: {
         } else if (isReplaced) {
           teardownSocket();
           consecutiveReplacedCount += 1;
-          if (linkedSessionAvailable && consecutiveReplacedCount === 1) {
-            // Single 440 often comes from overlapping socket close during network switch; try 1 gentle recovery
+          if (linkedSessionAvailable && consecutiveReplacedCount <= 2) {
+            // Transient 440 often happens when an old socket overlaps a new one during reconnects
             reconnectAttemptCount = Math.max(1, reconnectAttemptCount + 1);
-            scheduleReconnect(6500, myGeneration, {
+            const delayMs = consecutiveReplacedCount === 1 ? 6500 : 12000;
+            scheduleReconnect(delayMs, myGeneration, {
               message: 'Reconexión temporal detectada (código 440); restableciendo enlace...',
             });
           } else {
@@ -1226,6 +1241,7 @@ export async function startWhatsAppPairingSession(
 
 export async function repairWhatsAppConnection(options?: {
   fullReset?: boolean;
+  purgeSignal?: boolean;
 }): Promise<WhatsAppSessionState> {
   userLoggedOutManually = false;
   consecutiveReplacedCount = 0;
@@ -1256,9 +1272,12 @@ export async function repairWhatsAppConnection(options?: {
   }
 
   restoreBackupCredsIfNeeded();
-  purgeSignalSessionFiles();
+  if (options?.purgeSignal) {
+    purgeSignalSessionFiles();
+  }
 
   if (!hasValidLinkedCreds()) {
+    // Only clear auth dir if there is truly no linked QR/pairing session saved
     clearAuthDir();
   }
 
@@ -1266,7 +1285,7 @@ export async function repairWhatsAppConnection(options?: {
 }
 
 export async function repairWhatsAppSignalSessions(): Promise<WhatsAppSessionState> {
-  return repairWhatsAppConnection({ fullReset: false });
+  return repairWhatsAppConnection({ fullReset: false, purgeSignal: true });
 }
 
 export async function logoutWhatsAppSession(): Promise<WhatsAppSessionState> {
