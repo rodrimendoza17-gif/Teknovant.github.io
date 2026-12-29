@@ -13,7 +13,7 @@
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs",
+    "build:server": "node scripts/build-server.mjs",
     "build:desktop": "npm run build && npm run build:server",
     "desktop:dev": "npm run build:desktop && npx electron .",
     "desktop:exe": "npm run build:desktop && npx electron-builder --win nsis portable --x64 --config electron-builder.yml",

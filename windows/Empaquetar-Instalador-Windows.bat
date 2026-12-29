@@ -11,15 +11,16 @@ if %ERRORLEVEL% NEQ 0 (
   exit /b 1
 )
 
+if exist ".env" attrib -r ".env" >nul 2>&1
 if not exist ".env" (
   if exist ".env.example" (
-    copy ".env.example" ".env" >nul
+    copy /y ".env.example" ".env" >nul 2>&1
   ) else (
-    type nul > ".env"
+    type nul > ".env" 2>nul
   )
 )
 
-powershell -NoProfile -Command "if (Test-Path '.env' -PathType Container) { Remove-Item '.env' -Recurse -Force }; $raw = Get-Content -Path '.env' -Raw -ErrorAction SilentlyContinue; if ($raw -match '(GEMINI_API_KEY|GROQ_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|CUSTOM_AI_BASE_URL)\s*=\s*[\x22\x27]?[^\s\x22\x27]{6,}[\x22\x27]?') { exit 0 } else { exit 1 }"
+powershell -NoProfile -Command "try { if (Test-Path '.env' -PathType Container) { Remove-Item '.env' -Recurse -Force -ErrorAction SilentlyContinue }; $raw = Get-Content -Path '.env' -Raw -ErrorAction SilentlyContinue; if ($raw -match '(GEMINI_API_KEY|GROQ_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|ANTHROPIC_API_KEY|DEEPSEEK_API_KEY|CUSTOM_AI_BASE_URL)\s*=\s*[\x22\x27]?[^\s\x22\x27]{6,}[\x22\x27]?') { exit 0 } else { exit 1 } } catch { exit 1 }"
 if %ERRORLEVEL% EQU 0 goto after_ai_prompt
 
 call "windows\Configurar-API-IA.bat" --no-pause
